@@ -46,3 +46,32 @@ models:
     api_key_env: DEEPSEEK_API_KEY
     params:
       max_tokens: 8192
+  # ── 硅基流动 SiliconFlow（模型名带厂商前缀，故展示名加 sf- 前缀）──
+  # 平台 model 字段形如 deepseek-ai/DeepSeek-V4.1-Flash，前缀不能省。
+  - name: sf-deepseek-v41-flash
+    api_model: deepseek-ai/DeepSeek-V4.1-Flash
+    base_url: https://api.siliconflow.cn/v1
+    api_key_env: SILICONFLOW_API_KEY
+    params:
+      max_tokens: 8192
+  - name: sf-deepseek-v4-pro
+    api_model: deepseek-ai/DeepSeek-V4-Pro
+    base_url: https://api.siliconflow.cn/v1
+    api_key_env: SILICONFLOW_API_KEY
+    params:
+      max_tokens: 8192
+  - name: sf-glm-5.3-flash
+    api_model: zai-org/GLM-5.3-Flash
+    base_url: https://api.siliconflow.cn/v1
+    api_key_env: SILICONFLOW_API_KEY
+  # ── OpenCode（AI 网关，模型名不带前缀；免费档只能用它自己的客户端，这里不配）──
+  - name: oc-deepseek-v41-flash
+    api_model: deepseek-v4.1-flash
+    base_url: https://opencode.ai/inference/openai/v1
+    api_key_env: OPENCODE_API_KEY
+    params:
+      max_tokens: 8192
+  - name: oc-glm-5.3-flash
+    api_model: glm-5.3-flash
+    base_url: https://opencode.ai/inference/openai/v1
+    api_key_env: OPENCODE_API_KEY

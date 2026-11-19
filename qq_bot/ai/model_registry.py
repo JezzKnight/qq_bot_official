@@ -103,6 +103,15 @@ class ModelRegistry:
         spec = self.resolve(name)
         return spec.params if spec else ModelParams()
 
+    def is_configured(self, name: str) -> bool:
+        """该模型的密钥是否已就位（未声明 api_key_env 视为无需密钥）。"""
+        spec = self.get(name)
+        if spec is None:
+            return False
+        if not spec.api_key_env:
+            return True
+        return bool(spec.api_key)
+
 
 def _as_params(raw: dict[str, Any] | None, base: ModelParams) -> ModelParams:
     """合并 defaults 与条目级参数。"""

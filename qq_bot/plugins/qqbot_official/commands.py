@@ -160,6 +160,12 @@ async def _model(event: Any, reply: QQReply, arg: str) -> None:
         await reply.passive(f"没有这个模型。可选：{', '.join(names)}")
         return
 
+    registry = get_registry()
+    spec = registry.get(arg)
+    if spec is not None and not registry.is_configured(arg):
+        await reply.passive(f"{arg} 的密钥 {spec.api_key_env} 没配置，先用别的模型")
+        return
+
     set_session_model(session_id, arg)
     await reply.passive(f"已切换到 {arg}")
 
