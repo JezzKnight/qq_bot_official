@@ -24,7 +24,7 @@ class PageState:
 
 @dataclass(slots=True)
 class State:
-    """``data/gbf/state.json`` 的内容。"""
+    """``<产物目录>/state.json`` 的内容。"""
 
     rc_cursor: str | None = None
     checked_at: str | None = None

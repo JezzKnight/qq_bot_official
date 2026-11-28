@@ -17,8 +17,9 @@ dependencies = [
     "nonebot-adapter-qq>=1.7.3",
     # 视频工具：B 站/抖音页面解析与下载
     "yt-dlp>=2025.1.0",
-    # GBF 数据客户端（package/gbf-client），由它的 pyproject 自己声明 curl_cffi
-    "gbf-client",
+    # 数据供应：两个平台客户端各自声明自己的抓取依赖
+    "huijiwiki",
+    "gamekee",
 ]
 
 [project.optional-dependencies]
@@ -40,11 +41,12 @@ dev = [
 ]
 
 [tool.uv.workspace]
-# GBF 数据抓取是独立包，bot 只通过依赖使用它
-members = ["package/gbf-client"]
+# 数据供应是独立包（多游戏共用），bot 只通过依赖使用它们
+members = ["package/huijiwiki", "package/gamekee"]
 
 [tool.uv.sources]
-gbf-client = { workspace = true }
+huijiwiki = { workspace = true }
+gamekee = { workspace = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

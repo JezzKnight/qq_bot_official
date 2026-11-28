@@ -8,7 +8,8 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "gbf-client",
+    "gamekee",
+    "huijiwiki",
     "qq-bot-official",
 ]
 
@@ -414,9 +415,9 @@ wheels = [
 ]
 
 [[package]]
-name = "gbf-client"
+name = "gamekee"
 version = "0.1.0"
-source = { editable = "package/gbf-client" }
+source = { editable = "package/gamekee" }
 dependencies = [
     { name = "anyio" },
     { name = "curl-cffi" },
@@ -513,6 +514,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/b1/df/48c586a5fe32a0f01324ee087459e112ebb7224f646c0b5023f5e79e9956/httpx-0.28.1.tar.gz", hash = "sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc", size = 141406, upload-time = "2024-12-06T15:37:23.222Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl", hash = "sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad", size = 73517, upload-time = "2024-12-06T15:37:21.509Z" },
+]
+
+[[package]]
+name = "huijiwiki"
+version = "0.1.0"
+source = { editable = "package/huijiwiki" }
+dependencies = [
+    { name = "anyio" },
+    { name = "curl-cffi" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "anyio", specifier = ">=4.0" },
+    { name = "curl-cffi", specifier = ">=0.16.3" },
 ]
 
 [[package]]
@@ -1391,8 +1407,9 @@ source = { virtual = "." }
 dependencies = [
     { name = "anyio" },
     { name = "asyncpg" },
-    { name = "gbf-client" },
+    { name = "gamekee" },
     { name = "httpx" },
+    { name = "huijiwiki" },
     { name = "nonebot-adapter-qq" },
     { name = "nonebot-plugin-localstore" },
     { name = "nonebot2", extra = ["fastapi"] },
@@ -1422,8 +1439,9 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.15.1" },
     { name = "asyncpg", specifier = ">=0.32.0" },
-    { name = "gbf-client", editable = "package/gbf-client" },
+    { name = "gamekee", editable = "package/gamekee" },
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "huijiwiki", editable = "package/huijiwiki" },
     { name = "nonebot-adapter-qq", specifier = ">=1.7.3" },
     { name = "nonebot-plugin-localstore", specifier = ">=0.7.4" },
     { name = "nonebot2", extras = ["fastapi"], specifier = ">=2.5.0" },
