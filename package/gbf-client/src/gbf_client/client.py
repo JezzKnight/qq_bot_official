@@ -18,6 +18,9 @@ import anyio
 if TYPE_CHECKING:
     from curl_cffi.requests import Session
 
+if TYPE_CHECKING:
+    from typing import Self
+
 logger = logging.getLogger(__name__)
 
 WIKI_BASE = "https://gbf.huijiwiki.com"
@@ -205,6 +208,12 @@ class GbfClient:
             msg = f"图片下载失败 HTTP {response.status_code}: {url}"
             raise GbfError(msg)
         return response.content
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
 
     async def aclose(self) -> None:
         if self._session is not None:

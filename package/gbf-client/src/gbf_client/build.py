@@ -18,11 +18,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from qq_bot.gbf.client import HTTP_NOT_MODIFIED
-from qq_bot.gbf.config import PAGES, BuildLayout
-from qq_bot.gbf.images import fetch_thumbs, save_thumb
-from qq_bot.gbf.state import PageState, State
-from qq_bot.gbf.tables import (
+from gbf_client.client import HTTP_NOT_MODIFIED
+from gbf_client.config import PAGES, BuildLayout
+from gbf_client.images import fetch_thumbs, save_thumb
+from gbf_client.state import PageState, State
+from gbf_client.tables import (
     Character,
     TableError,
     build_characters,
@@ -31,7 +31,7 @@ from qq_bot.gbf.tables import (
 )
 
 if TYPE_CHECKING:
-    from qq_bot.gbf.client import GbfClient
+    from gbf_client.client import GbfClient
 
 logger = logging.getLogger(__name__)
 

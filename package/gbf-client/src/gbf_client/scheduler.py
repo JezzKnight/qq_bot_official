@@ -2,7 +2,7 @@
 
 用法（在 nonebot 启动钩子里起一个后台任务）::
 
-    from qq_bot.gbf.scheduler import start_refresh_task
+    from gbf_client.scheduler import start_refresh_task
 
     start_refresh_task(interval_seconds=6 * 3600)
 
@@ -15,9 +15,9 @@ import asyncio
 import logging
 import random
 
-from qq_bot.gbf.build import BuildError, check, pull
-from qq_bot.gbf.client import GbfClient, GbfError
-from qq_bot.gbf.config import BuildLayout
+from gbf_client.build import BuildError, check, pull
+from gbf_client.client import GbfClient, GbfError
+from gbf_client.config import BuildLayout
 
 logger = logging.getLogger(__name__)
 

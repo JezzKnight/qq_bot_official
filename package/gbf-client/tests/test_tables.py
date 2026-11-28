@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from qq_bot.gbf.build import BuildLayout
-from qq_bot.gbf.images import parse_thumb_name, to_thumb
-from qq_bot.gbf.tables import TableError, build_characters, parse_tabx
+from gbf_client.build import BuildLayout
+from gbf_client.images import parse_thumb_name, to_thumb
+from gbf_client.tables import TableError, build_characters, parse_tabx
 
 if TYPE_CHECKING:
     from pathlib import Path

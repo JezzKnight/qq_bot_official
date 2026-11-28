@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from qq_bot.gbf.client import GbfClient
+    from gbf_client.client import GbfClient
 
 logger = logging.getLogger(__name__)
 

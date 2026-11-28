@@ -1,5 +1,5 @@
 # ruff: noqa: T201  # 命令行入口用 print 输出
-"""命令行入口：``python -m qq_bot.gbf check|pull|verify|promote|status``。"""
+"""命令行入口：``python -m gbf_client check|pull|verify|promote|status``。"""
 
 from __future__ import annotations
 
@@ -10,17 +10,17 @@ import logging
 import sys
 from pathlib import Path
 
-from qq_bot.gbf.build import BuildError, check, latest_version, promote, pull, verify
-from qq_bot.gbf.client import GbfClient, GbfError
-from qq_bot.gbf.config import BuildLayout
-from qq_bot.gbf.state import State
+from gbf_client.build import BuildError, check, latest_version, promote, pull, verify
+from gbf_client.client import GbfClient, GbfError
+from gbf_client.config import BuildLayout
+from gbf_client.state import State
 
-logger = logging.getLogger("qq_bot.gbf")
+logger = logging.getLogger("gbf_client")
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m qq_bot.gbf", description="GBF 角色数据流水线"
+        prog="gbf-client", description="GBF 角色数据流水线"
     )
     parser.add_argument(
         "--data-dir", type=Path, default=None, help="产物目录（默认 data/gbf）"
