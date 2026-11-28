@@ -7,7 +7,7 @@ from nonebot.adapters.qq import Adapter as QQAdapter
 
 from qq_bot.logging_config import init_logging
 
-# NoneBot 只把 .env 读进 Config，不会写入 os.environ；PG_* 等由服务层用 os.getenv 读取
+# load_dotenv 把 .env 写进 os.environ；DATABASE_URL 等由服务层 os.getenv 读取
 load_dotenv(Path(__file__).with_name(".env"))
 nonebot.init()
 init_logging()

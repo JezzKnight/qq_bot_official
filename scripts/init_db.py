@@ -1,9 +1,12 @@
 """一次性初始化 PostgreSQL：建库；建表由 bot 启动时的迁移自动完成。
 
 用法：
-    uv run python scripts/init_db.py                    # 按 .env 的 PG_* 建库
+    uv run python scripts/init_db.py                    # 按 .env 的 DATABASE_URL 建库
     uv run python scripts/init_db.py --create-user      # 角色不存在时一并创建
     uv run python scripts/init_db.py --database qq_bot  # 覆盖库名
+
+连接参数全部来自 ``DATABASE_URL`` 一行连接串（见 ``qq_bot/memory/dsn.py``）：
+脚本从中解析出用户、密码、主机、端口与库名，再换到维护库 ``postgres`` 执行 DDL。
 
 只做两件事：
 1. 连到维护库 ``postgres``，检查目标库是否存在，不存在就 ``CREATE DATABASE``；
@@ -17,31 +20,31 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import sys
 from pathlib import Path
-from urllib.parse import quote as urlquote
 
 import asyncpg
 from dotenv import load_dotenv
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+# 允许直接 `python scripts/init_db.py` 运行
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_REPO_ROOT))
+
 load_dotenv(_REPO_ROOT / ".env")
 
-_DEFAULT_DB = "qq_bot_official"
+from qq_bot.memory.dsn import (
+    DatabaseUrl,
+    DatabaseUrlError,
+    database_url,
+    parse_database_url,
+)
+
 _MAINTENANCE_DB = "postgres"
 
 
-def _env(name: str, default: str = "") -> str:
-    return os.getenv(name, default).strip()
-
-
-def _dsn(database: str) -> str:
-    user = _env("PG_USER", "postgres")
-    password = urlquote(_env("PG_PASSWORD"), safe="")
-    host = _env("PG_HOST", "127.0.0.1")
-    port = _env("PG_PORT", "5432")
-    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+def _parse_target() -> DatabaseUrl:
+    """从 .env 的 DATABASE_URL 解析连接参数。"""
+    return parse_database_url(database_url())
 
 
 def _ident(name: str) -> str:
@@ -55,14 +58,26 @@ def _ident(name: str) -> str:
     return f'"{name}"'
 
 
-async def init(database: str, *, create_user: bool) -> int:
-    user = _env("PG_USER", "postgres")
+async def init(database: str | None, *, create_user: bool) -> int:
     try:
-        conn = await asyncpg.connect(_dsn(_MAINTENANCE_DB))
+        base = _parse_target()
+    except DatabaseUrlError as exc:
+        print(f"{exc}；检查 .env 的 DATABASE_URL", file=sys.stderr)
+        return 1
+    if not base.user:
+        print(
+            "DATABASE_URL 缺少用户名（形如 postgresql://user:pass@host:5432/db）",
+            file=sys.stderr,
+        )
+        return 1
+    user = base.user
+    target = database or base.database
+    try:
+        conn = await asyncpg.connect(base.render(database=_MAINTENANCE_DB))
     except Exception as exc:
         print(f"连不上 PostgreSQL（{_MAINTENANCE_DB} 库）: {exc}", file=sys.stderr)
         print(
-            "检查 .env 的 PG_HOST/PG_PORT/PG_USER/PG_PASSWORD，"
+            "检查 .env 的 DATABASE_URL，"
             "以及 docker 容器是否把端口发布到 127.0.0.1:5432。",
             file=sys.stderr,
         )
@@ -80,23 +95,18 @@ async def init(database: str, *, create_user: bool) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            password = _env("PG_PASSWORD")
-            literal = await conn.fetchval("SELECT quote_literal($1)", password)
-            await conn.execute(
-                f"CREATE ROLE {_ident(user)} LOGIN PASSWORD {literal}"
-            )
+            literal = await conn.fetchval("SELECT quote_literal($1)", base.password)
+            await conn.execute(f"CREATE ROLE {_ident(user)} LOGIN PASSWORD {literal}")
             print(f"已创建角色 {user}")
 
         db_exists = await conn.fetchval(
-            "SELECT 1 FROM pg_database WHERE datname = $1", database
+            "SELECT 1 FROM pg_database WHERE datname = $1", target
         )
         if db_exists:
-            print(f"数据库 {database} 已存在，跳过创建")
+            print(f"数据库 {target} 已存在，跳过创建")
         else:
-            await conn.execute(
-                f"CREATE DATABASE {_ident(database)} OWNER {_ident(user)}"
-            )
-            print(f"已创建数据库 {database}（owner={user}）")
+            await conn.execute(f"CREATE DATABASE {_ident(target)} OWNER {_ident(user)}")
+            print(f"已创建数据库 {target}（owner={user}）")
     finally:
         await conn.close()
 
@@ -105,16 +115,18 @@ async def init(database: str, *, create_user: bool) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="初始化 PostgreSQL：按 DATABASE_URL 建库（表由 bot 启动时迁移）"
+    )
     parser.add_argument(
         "--database",
-        default=_env("PG_DB", _DEFAULT_DB),
-        help=f"目标库名，默认取 PG_DB（当前 {_env('PG_DB', _DEFAULT_DB)}）",
+        default=None,
+        help="目标库名，默认取 DATABASE_URL 里的库名",
     )
     parser.add_argument(
         "--create-user",
         action="store_true",
-        help="角色不存在时用 PG_PASSWORD 创建（需要 CREATEROLE 权限）",
+        help="角色不存在时用 DATABASE_URL 里的密码创建（需要 CREATEROLE 权限）",
     )
     args = parser.parse_args()
     try:

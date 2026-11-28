@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────
 # 记忆子系统配置（可安全入库：不含密钥）
-# 数据库连接沿用 .env 的 PG_HOST/PG_PORT/PG_DB/PG_USER/PG_PASSWORD
+# 数据库连接沿用 .env 的 DATABASE_URL（一行连接串，自动解析）
 # 设计见 docs/memory-design.md，实施见 docs/memory-implementation-plan.md
 # ─────────────────────────────────────────────────────────────
 

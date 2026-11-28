@@ -35,7 +35,7 @@ QQ | Bot <AppID> connected
 | `QQ_BOTS` | 机器人 AppID/AppSecret/intent（JSON；按钮面板需要 `interaction:true`）|
 | `QQ_IS_SANDBOX` | 是否沙盒 |
 | `QQ_GROUP_FULL_MESSAGES` | 群主开启全量消息后设 true |
-| `PG_*` | PostgreSQL 连接 |
+| `DATABASE_URL` | PostgreSQL 一行连接串（`postgresql://user:password@host:5432/db`，特殊字符需 URL 编码）|
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
 | `BILIBILI_COOKIE` | B 站登录 Cookie（AI 字幕需要；至少 `SESSDATA=...`）|
@@ -83,9 +83,9 @@ uv sync --frozen --no-dev          # 只装运行时依赖，不装 pytest/ruff
 
 cp .env.example .env && chmod 600 .env
 # 必改：QQ_BOTS、QQ_IS_SANDBOX=false、HOST=127.0.0.1（不要 0.0.0.0）、
-#      PG_*（指向 Docker 发布的 127.0.0.1:5432）、各 API Key、ADMIN_OPENIDS
+#      DATABASE_URL（指向 Docker 发布的 127.0.0.1:5432）、各 API Key、ADMIN_OPENIDS
 
-.venv/bin/python scripts/init_db.py    # 建库（角色沿用 PG_USER；--create-user 可代建）
+.venv/bin/python scripts/init_db.py    # 建库（账号沿用 DATABASE_URL；--create-user 可代建）
 ./run_bot.sh                           # 首次启动时自动建表，无需手动执行 SQL
 ```
 

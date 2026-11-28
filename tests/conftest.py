@@ -6,13 +6,13 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
-from urllib.parse import quote
 
 import asyncpg
 import pytest_asyncio
 from dotenv import load_dotenv
+
+from qq_bot.memory.dsn import database_url, parse_database_url
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -21,11 +21,8 @@ TEST_DB = "qq_bot_test"
 
 
 def _dsn(database: str) -> str:
-    user = os.getenv("PG_USER", "postgres")
-    password = quote(os.getenv("PG_PASSWORD", ""), safe="")
-    host = os.getenv("PG_HOST", "127.0.0.1")
-    port = os.getenv("PG_PORT", "5432")
-    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+    """把 DATABASE_URL 的库名换成测试库。"""
+    return parse_database_url(database_url()).render(database=database)
 
 
 async def _recreate_database() -> None:

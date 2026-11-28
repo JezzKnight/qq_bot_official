@@ -1,7 +1,7 @@
 """记忆子系统配置：读 ``memory.yaml``（与 model.yaml 同款模式）。
 
-数据库连接参数来自环境变量 PG_*（.env 由插件入口 load_dotenv 导出），
-也可在 yaml 里用 ``dsn`` 直接覆盖。
+数据库连接来自环境变量 ``DATABASE_URL``（一行连接串，见 .env）；
+user/password/host/port/db 由 ``qq_bot/memory/dsn.py`` 自动解析。
 """
 
 from __future__ import annotations
@@ -10,9 +10,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import yaml
+
+from qq_bot.memory.dsn import database_url
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_FILE = "memory.yaml"
@@ -23,10 +24,6 @@ _BACKENDS = frozenset({"postgres", "sqlite"})
 
 class MemoryConfigError(Exception):
     """memory.yaml 缺失或格式非法。"""
-
-
-def _env(name: str, default: str = "") -> str:
-    return os.getenv(name, default).strip()
 
 
 @dataclass(frozen=True)
@@ -52,21 +49,13 @@ class RetentionConfig:
 @dataclass(frozen=True)
 class MemoryConfig:
     backend: str = "postgres"
-    dsn: str = ""
     short_term: ShortTermConfig = field(default_factory=ShortTermConfig)
     compression: CompressionConfig = field(default_factory=CompressionConfig)
     retention: RetentionConfig = field(default_factory=RetentionConfig)
 
     def connection_dsn(self) -> str:
-        """返回 asyncpg 可用的 DSN；dsn 为空时用 PG_* 环境变量拼装。"""
-        if self.dsn:
-            return self.dsn
-        user = _env("PG_USER", "postgres")
-        password = quote(_env("PG_PASSWORD"), safe="")
-        host = _env("PG_HOST", "127.0.0.1")
-        port = _env("PG_PORT", "5432")
-        database = _env("PG_DB", "qq_bot")
-        return f"postgresql://{user}:{password}@{host}:{port}/{database}"
+        """返回 asyncpg 可用的 DSN（直接读 ``DATABASE_URL``）。"""
+        return database_url()
 
 
 def _as_int(raw: dict[str, Any], key: str, default: int) -> int:
@@ -112,7 +101,6 @@ def load_memory_config(path: str | Path | None = None) -> MemoryConfig:
 
     return MemoryConfig(
         backend=backend,
-        dsn=str(data.get("dsn") or "").strip(),
         short_term=ShortTermConfig(
             conversation_window=_as_int(
                 short, "conversation_window", base.conversation_window
