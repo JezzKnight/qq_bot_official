@@ -17,6 +17,7 @@ dependencies = [
     "nonebot-adapter-qq>=1.7.3",
     # 视频工具：B 站/抖音页面解析与下载
     "yt-dlp>=2025.1.0",
+    "curl-cffi>=0.17.0",
 ]
 
 [project.optional-dependencies]
