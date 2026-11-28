@@ -47,6 +47,9 @@ QQ | Bot <AppID> connected
 ```
 config/conversation.yaml  # 对话机制参数（概率/窗口/关键词/judge/会话图）
 config/video.yaml         # 视频上限/抽帧/超时/模型（Cookie 仍在 .env）
+config/model.yaml         # 模型端点、展示名、采样参数
+config/memory.yaml        # 记忆窗口、压缩、保留策略
+config/stickers.yaml      # 表情包清单与使用时机
 qq_bot/
 ├── platform/           # 端口（Incoming/ReplyTarget）与 QQ 适配器
 ├── chat/               # 一轮对话核心、提示词、落库、用量

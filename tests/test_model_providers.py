@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_CONFIG = _REPO_ROOT / "model.yaml"
+_CONFIG = _REPO_ROOT / "config" / "model.yaml"
 
 # 展示名前缀 → (端点, 密钥环境变量)：前缀是给人看的，必须和配置对得上
 _PREFIXES = {

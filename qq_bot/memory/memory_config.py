@@ -1,4 +1,4 @@
-"""记忆子系统配置：读 ``memory.yaml``（与 model.yaml 同款模式）。
+"""记忆子系统配置：读 ``config/memory.yaml``（与 config/model.yaml 同款模式）。
 
 数据库连接来自环境变量 ``DATABASE_URL``（一行连接串，见 .env）；
 user/password/host/port/db 由 ``qq_bot/memory/dsn.py`` 自动解析。
@@ -16,7 +16,7 @@ import yaml
 from qq_bot.memory.dsn import database_url
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_FILE = "memory.yaml"
+DEFAULT_CONFIG_FILE = Path("config") / "memory.yaml"
 ENV_CONFIG_PATH = "MEMORY_CONFIG"
 
 _BACKENDS = frozenset({"postgres", "sqlite"})

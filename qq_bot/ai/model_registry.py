@@ -1,4 +1,4 @@
-"""模型注册表：从 model.yaml 读取模型端点与参数，密钥仍由 .env 提供。
+"""模型注册表：从 config/model.yaml 读取模型端点与参数，密钥仍由 .env 提供。
 
 设计要点（见 docs/迭代记录.md §81）：
 - YAML 只放"参数"、不放密钥：条目用 ``api_key_env`` 指向环境变量名，值留在 .env。
@@ -18,7 +18,7 @@ import yaml
 
 # 相对路径按仓库根解析（本文件位于 qq_bot/ai/）
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_FILE = "model.yaml"
+DEFAULT_CONFIG_FILE = Path("config") / "model.yaml"
 ENV_CONFIG_PATH = "AI_MODEL_CONFIG"
 
 
@@ -125,7 +125,7 @@ def _as_params(raw: dict[str, Any] | None, base: ModelParams) -> ModelParams:
 
 
 def _resolve_path(path: str | Path | None) -> Path:
-    """解析配置文件路径：显式参数 > 环境变量 AI_MODEL_CONFIG > 默认 model.yaml。"""
+    """解析路径：显式参数 > AI_MODEL_CONFIG > config/model.yaml。"""
     raw = str(path or os.getenv(ENV_CONFIG_PATH, DEFAULT_CONFIG_FILE)).strip()
     candidate = Path(raw).expanduser()
     return candidate if candidate.is_absolute() else _REPO_ROOT / candidate
@@ -140,23 +140,23 @@ def load_registry(path: str | Path | None = None) -> ModelRegistry:
     try:
         data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
-        msg = f"model.yaml 解析失败: {exc}"
+        msg = f"config/model.yaml 解析失败: {exc}"
         raise ModelConfigError(msg) from exc
     if not isinstance(data, dict):
-        msg = "model.yaml 顶层必须是映射（mapping）"
+        msg = "config/model.yaml 顶层必须是映射（mapping）"
         raise ModelConfigError(msg)
 
     base = _as_params(data.get("defaults"), ModelParams())
     raw_models = data.get("models") or []
     if not isinstance(raw_models, list) or not raw_models:
-        msg = "model.yaml 的 models 不能为空"
+        msg = "config/model.yaml 的 models 不能为空"
         raise ModelConfigError(msg)
 
     specs: list[ModelSpec] = []
     seen: set[str] = set()
     for item in raw_models:
         if not isinstance(item, dict) or not item.get("name"):
-            msg = "models 条目缺少 name"
+            msg = "config/model.yaml 的 models 条目缺少 name"
             raise ModelConfigError(msg)
         name = str(item["name"]).strip()
         if name in seen:
