@@ -25,6 +25,7 @@ from nonebot.rule import Rule
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat import conversation, passive_window, presence
 from qq_bot.chat.autotrigger import maybe_autotrigger
+from qq_bot.chat.conversation_config import get_conversation_config
 from qq_bot.chat.turn import run_turn
 from qq_bot.memory.memory_config import get_memory_config
 from qq_bot.platform.ports import Incoming
@@ -157,10 +158,10 @@ async def _rebuild_conversation(group_key: str) -> None:
 
 
 async def _observe_conversation(
-    bot: Bot, event: QQMessageEvent, incoming: Incoming, config: AiChatConfig
+    bot: Bot, event: QQMessageEvent, incoming: Incoming
 ) -> bool:
     """把群消息喂给会话图；本群首次出现时先从数据库回填。返回是否 @ 了 bot。"""
-    if not incoming.group_key or not config.group_conversation_enabled:
+    if not incoming.group_key or not get_conversation_config().graph_enabled:
         return False
     bot_id = str(getattr(bot, "self_id", "") or "")
     if bot_id:
@@ -204,9 +205,10 @@ def _carry_last_message(incoming: Incoming) -> Incoming | None:
 async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
     incoming = qq_from_event(event, reply=QQReply(bot, event))
     config = get_plugin_config(AiChatConfig)
+    conv_config = get_conversation_config()
     mention_bot = False
     if incoming.group_key:
-        mention_bot = await _observe_conversation(bot, event, incoming, config)
+        mention_bot = await _observe_conversation(bot, event, incoming)
     carried: Incoming | None = None
     if not incoming.text and not incoming.images:
         if not incoming.group_key or not mention_bot:
@@ -217,7 +219,7 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
         if carried is None:
             presence.manager.open_window(
                 incoming.group_key,
-                config=presence.config_from(config),
+                config=conv_config.presence,
                 now=time.monotonic(),
                 reason="passive_empty",
             )
@@ -237,7 +239,7 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
             user_key=incoming.user_key,
             text=incoming.text,
             message_id=incoming.message_id,
-            config=presence.config_from(config),
+            config=conv_config.presence,
             now=time.monotonic(),
         )
         if decision.action is presence.Action.MUTE_ACK:
@@ -260,7 +262,7 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
             presence.manager.note_passive(incoming.group_key, now=now)
             presence.manager.open_window(
                 incoming.group_key,
-                config=presence.config_from(config),
+                config=conv_config.presence,
                 now=now,
             )
             conversation.manager.note_bot(incoming.group_key, body or "", at=now)
@@ -320,10 +322,17 @@ if _FULL_GROUP:
     async def handle_full_message(bot: Bot, event: QQMessageEvent) -> None:
         config = get_plugin_config(AiChatConfig)
         incoming = qq_from_event(event, reply=QQReply(bot, event))
-        await _observe_conversation(bot, event, incoming, config)
+        await _observe_conversation(bot, event, incoming)
         await _record_full_message(bot, event, incoming=incoming)
-        if config.group_presence_enabled:
-            await maybe_autotrigger(bot, event, config=config, incoming=incoming)
+        conv_config = get_conversation_config()
+        if conv_config.enabled:
+            await maybe_autotrigger(
+                bot,
+                event,
+                config=config,
+                presence_config=conv_config.presence,
+                incoming=incoming,
+            )
 
 
 @command_matcher.handle()

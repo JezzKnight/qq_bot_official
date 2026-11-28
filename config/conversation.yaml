@@ -1,0 +1,87 @@
+# 对话拉起机制（群聊存在感）参数。
+#
+# 总开关在 .env 的 AUTO_CONVERSATION_ENABLED：
+#   true  —— 抽奖接话、关键词、复读机、回钩等自动接话机制全部生效；
+#   false —— 只保留 @bot（及私聊）触发对话，其余自动接话全部关闭。
+#
+# 改完本文件后重启进程生效；会话图总开关也在本文件（graph.enabled）。
+
+presence:
+  # 每条合格消息的抽奖概率
+  rate: 0.6
+  # 在场窗口长度（秒）
+  window_sec: 300
+  # 窗口内概率倍率
+  rate_in_window: 1.6
+  # 唤醒后的活跃期（秒）
+  active_grace_sec: 120
+  # AWAKE 下的防抖等待（秒），0 关闭
+  debounce_sec: 8
+  # 两次主动发言的最小间隔（秒）
+  reply_cooldown_sec: 3
+  # 关窗后的抽奖冷却（秒）
+  wake_cooldown_sec: 300
+  # 每群每日主动条数上限
+  daily_active: 120
+  # 静默时长（秒）
+  mute_sec: 1800
+  # 静默触发词
+  mute_words:
+    - 闭嘴
+    - 别说了
+    - 安静
+  # 静默回执
+  mute_ack: 好
+  # 黑名单 openid
+  ignore_openids: []
+  # 纯图片消息的抽奖概率倍率
+  image_rate_mult: 0.5
+
+repeat:
+  enabled: true
+  # 触发复读所需的不同用户数
+  min_users: 3
+  # 统计窗口与同波去重窗口（秒）
+  window_sec: 90
+  # 可复读文本最大长度
+  max_chars: 20
+
+keyword:
+  # 精确匹配的 bot 名字
+  words:
+    - 大肥鱼
+  # 群级关键词冷却（秒）
+  cooldown_sec: 20
+  # 用户级关键词冷却（秒）
+  user_cooldown_sec: 20
+  # ABOUT 语境的窗口长度（秒）
+  window_sec: 300
+  # 过渡句之后的回钩有效期（秒）
+  hook_sec: 120
+  # 回钩期内接话概率
+  hook_rate: 1.0
+  # 同名异物：skip 跳过 / playful 装傻加入
+  homonym_mode: skip
+  # 过渡句参考的最近群消息条数
+  context_messages: 15
+  # 模型超时/失败时的兜底过渡句
+  fallback: 什么意思
+
+policy:
+  # 参与策略总开关
+  enabled: true
+  # 指向 bot 达到该分即强制回复
+  force_score: 0.9
+
+judge:
+  # 窗口内是否先让模型判 reply/pass/sleep
+  enabled: true
+  timeout_sec: 1.5
+  # 判定参考的最近群消息条数
+  context_messages: 8
+  # 连续 PASS 达到该次数自动退场
+  pass_limit: 3
+
+graph:
+  # 会话图总开关（关闭后不 observe，参与策略退化为 no_context）
+  enabled: true

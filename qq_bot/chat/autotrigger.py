@@ -112,6 +112,7 @@ async def maybe_autotrigger(  # noqa: PLR0913 —— 入口签名由插件固定
     event: Any,
     *,
     config: Any,
+    presence_config: PresenceConfig | None = None,
     incoming: Incoming | None = None,
     dispatch: Callable[[Any, Any], Awaitable[Any]] | None = None,
     now: float | None = None,
@@ -128,6 +129,7 @@ async def maybe_autotrigger(  # noqa: PLR0913 —— 入口签名由插件固定
             bot,
             event,
             config=config,
+            presence_config=presence_config,
             incoming=incoming,
             dispatch=dispatch,
             now=now,
@@ -297,6 +299,7 @@ async def _maybe_autotrigger(  # noqa: C901, PLR0911, PLR0912, PLR0913
     event: Any,
     *,
     config: Any,
+    presence_config: PresenceConfig | None,
     incoming: Incoming | None,
     dispatch: Callable[[Any, Any], Awaitable[Any]] | None,
     now: float | None,
@@ -318,7 +321,7 @@ async def _maybe_autotrigger(  # noqa: C901, PLR0911, PLR0912, PLR0913
         logger.debug("presence incoming missing, skip（应由插件传入）")
         return False
 
-    cfg = presence.config_from(config)
+    cfg = presence_config or presence.config_from(config)
     if not cfg.enabled:
         return False
 
@@ -343,6 +346,7 @@ async def _maybe_autotrigger(  # noqa: C901, PLR0911, PLR0912, PLR0913
             config=config,
             delay=cfg.debounce_sec,
             kwargs={
+                "presence_config": presence_config,
                 "dispatch": dispatch,
                 "send_text": send_text,
                 "send_repeat": send_repeat,
