@@ -50,6 +50,15 @@ class RawPage:
     etag: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class ParsedPage:
+    """``action=parse`` 的结果：渲染后的 HTML + 版本号。"""
+
+    page: str
+    html: str
+    revid: int
+
+
 class WikiClient:
     """带限速与重试的异步客户端（内部用同步 Session + 线程池）。
 
@@ -147,6 +156,28 @@ class WikiClient:
             body=body,
             last_modified=response.headers.get("Last-Modified"),
             etag=response.headers.get("ETag"),
+        )
+
+    async def parse_page(self, page: str) -> ParsedPage:
+        """取服务端渲染后的 HTML（中文描述、图标、CD 都已渲染好）。"""
+        doc = await self.get_json(
+            {
+                "action": "parse",
+                "page": page,
+                "prop": "text|revid",
+                "format": "json",
+                "formatversion": "2",
+            }
+        )
+        if "error" in doc:
+            code = str((doc.get("error") or {}).get("code", "unknown"))
+            msg = f"{page} 解析失败：{code}"
+            raise WikiError(msg)
+        parsed = doc.get("parse") or {}
+        return ParsedPage(
+            page=page,
+            html=str(parsed.get("text", "")),
+            revid=int(parsed.get("revid") or 0),
         )
 
     async def recent_changes(

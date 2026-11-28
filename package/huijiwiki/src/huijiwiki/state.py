@@ -31,6 +31,8 @@ class State:
     pages: dict[str, PageState] = field(default_factory=dict)
     images_last: str | None = None
     images_complete: bool = False
+    #: 角色页（奥义/技能/被动）增量探测游标
+    abilities_cursor: str | None = None
     builds: list[str] = field(default_factory=list)
 
     @classmethod
@@ -57,6 +59,7 @@ class State:
             pages=pages,
             images_last=doc.get("images_last"),
             images_complete=bool(doc.get("images_complete", False)),
+            abilities_cursor=doc.get("abilities_cursor"),
             builds=[str(v) for v in doc.get("builds", [])],
         )
 
@@ -75,6 +78,7 @@ class State:
             },
             "images_last": self.images_last,
             "images_complete": self.images_complete,
+            "abilities_cursor": self.abilities_cursor,
             "builds": self.builds,
         }
         tmp = path.with_suffix(".tmp")

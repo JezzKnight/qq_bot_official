@@ -79,9 +79,11 @@ MY = GameSpec(
     key="mygame",
     host="https://mygame.huijiwiki.com",
     pages={"characters": "Data:角色列表.tabx"},
-    parse_page=lambda key, payload: [...],   # 返回 list[dict]
+    parse_page=lambda key, payload: [...],  # 返回 list[dict]
     record_id_field="id",
-    image_rule=ImageRule(prefix="M_", pattern=..., id_from_match=..., name_from_match=...),
+    image_rule=ImageRule(
+        prefix="M_", pattern=..., id_from_match=..., name_from_match=...
+    ),
 )
 ```
 

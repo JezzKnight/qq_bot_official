@@ -5,6 +5,7 @@ description = "灰机（huijiwiki）平台数据客户端：多游戏的数据�
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "lxml>=5.0",
     # 站点在 Cloudflare 后面，按浏览器 TLS 指纹放行
     "curl_cffi>=0.16.3",
     "anyio>=4.0",

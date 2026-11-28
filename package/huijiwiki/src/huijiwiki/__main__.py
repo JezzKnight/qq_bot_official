@@ -72,6 +72,22 @@ def build_parser() -> argparse.ArgumentParser:
     pull_parser.add_argument(
         "--refresh-images", action="store_true", help="重新扫描全部缩略图"
     )
+    pull_parser.add_argument(
+        "--with-abilities",
+        action="store_true",
+        help="抓取角色页的奥义 / 技能 / 被动（每个角色 1 次请求）",
+    )
+    pull_parser.add_argument(
+        "--ability-limit",
+        type=int,
+        default=0,
+        help="本次最多抓多少个角色页（0 = 不限；建议先给小值试探）",
+    )
+    pull_parser.add_argument(
+        "--refresh-abilities",
+        action="store_true",
+        help="无视缓存，重抓已抓过的角色页",
+    )
     pull_parser.add_argument("--dry-run", action="store_true", help="只解析不落盘")
 
     sub.add_parser("status", help="查看本地游标、版本与缩略图数量")
@@ -125,6 +141,9 @@ async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) ->
                 with_images=not args.no_images,
                 image_limit=args.image_limit,
                 refresh_images=args.refresh_images,
+                with_abilities=args.with_abilities,
+                ability_limit=args.ability_limit,
+                refresh_abilities=args.refresh_abilities,
                 dry_run=args.dry_run,
             )
             result = await pull(client, layout, spec, options)

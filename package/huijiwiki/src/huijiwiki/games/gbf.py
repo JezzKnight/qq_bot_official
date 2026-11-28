@@ -9,6 +9,7 @@ import re
 from dataclasses import asdict, dataclass, field
 
 from huijiwiki.adapter import GameSpec, ImageRule
+from huijiwiki.games.gbf_pages import abilities_to_json, parse_abilities
 from huijiwiki.tabx import TableError, clean_cell, parse_tabx
 
 HOST = "https://gbf.huijiwiki.com"
@@ -115,6 +116,11 @@ def parse_page(key: str, payload: bytes) -> list[dict[str, object]]:
     return [character.to_dict() for character in build_characters(parse_tabx(payload))]
 
 
+def parse_ability_page(html: str) -> dict[str, list[dict[str, object]]]:
+    """角色页 HTML → 奥义 / 技能 / 被动。"""
+    return abilities_to_json(parse_abilities(html))
+
+
 def _thumb_id(match: re.Match[str]) -> int:
     return int(match.group(1))
 
@@ -129,6 +135,8 @@ GBF = GameSpec(
     pages={"characters": "Data:角色列表.tabx"},
     parse_page=parse_page,
     record_id_field="id",
+    ability_page="Char/{id}",
+    parse_ability_page=parse_ability_page,
     image_rule=ImageRule(
         prefix="M_",
         pattern=THUMB_PATTERN,

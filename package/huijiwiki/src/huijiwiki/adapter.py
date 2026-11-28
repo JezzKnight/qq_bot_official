@@ -54,6 +54,10 @@ class GameSpec:
     record_id_field: str
     namespace: int = 3500
     image_rule: ImageRule | None = None
+    #: 角色详情页模板（如 ``Char/{id}``）；为空表示该游戏没有可额外交付的详情页
+    ability_page: str | None = None
+    #: 解析详情页 HTML，返回 ``{kind: [dict, ...]}`` 结构
+    parse_ability_page: Callable[[str], dict[str, list[dict[str, Any]]]] | None = None
     #: 产物文件名（同一目录下不同游戏的布局相同，靠目录区分左右）
     record_file: str = "records.json"
     extra: dict[str, Any] = field(default_factory=dict)

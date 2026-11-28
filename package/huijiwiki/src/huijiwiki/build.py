@@ -60,6 +60,12 @@ class PullOptions:
     with_images: bool = True
     image_limit: int = 200
     refresh_images: bool = False
+    #: 是否抓取角色页上的奥义 / 技能 / 被动
+    with_abilities: bool = False
+    #: 本次最多抓多少个角色页（0 表示不限，建议显式传值）
+    ability_limit: int = 0
+    #: 无视缓存，重新抓已抓过的角色页
+    refresh_abilities: bool = False
     dry_run: bool = False
 
 
@@ -70,14 +76,15 @@ class PullResult:
     version: str = ""
     records: int = 0
     thumbs: int = 0
+    abilities: int = 0
     changed_pages: list[str] = field(default_factory=list)
     dry_run: bool = False
 
     def describe(self) -> str:
         prefix = "（dry-run）" if self.dry_run else ""
         return (
-            f"{prefix}记录 {self.records} 条、本次下载缩略图 {self.thumbs} 张、"
-            f"版本 {self.version or '-'}"
+            f"{prefix}记录 {self.records} 条、缩略图 {self.thumbs} 张、"
+            f"角色页 {self.abilities} 个、版本 {self.version or '-'}"
         )
 
 
@@ -124,6 +131,12 @@ async def pull(
         records.extend(spec.parse_page(key, payload))
     ids = _record_ids(records, spec)
 
+    fetched_abilities = 0
+    if opts.with_abilities and spec.ability_page and not opts.dry_run:
+        fetched_abilities = await _fill_abilities(
+            client, layout, spec, records, state, opts
+        )
+
     thumbs = 0
     if opts.with_images and spec.image_rule is not None:
         thumbs = await _pull_images(
@@ -142,6 +155,7 @@ async def pull(
             version=version,
             records=len(records),
             thumbs=thumbs,
+            abilities=fetched_abilities,
             changed_pages=changed,
             dry_run=True,
         )
@@ -155,6 +169,7 @@ async def pull(
         "built_at": version,
         "records": len(records),
         "thumbs_downloaded": thumbs,
+        "abilities_fetched": fetched_abilities,
         "pages": {
             key: {
                 "page": spec.pages[key],
@@ -176,8 +191,103 @@ async def pull(
         version=version,
         records=len(records),
         thumbs=thumbs,
+        abilities=fetched_abilities,
         changed_pages=changed,
     )
+
+
+async def _fill_abilities(  # noqa: PLR0913, PLR0917 - 分步函数，参数顺序固定
+    client: WikiClient,
+    layout: BuildLayout,
+    spec: GameSpec,
+    records: list[dict[str, Any]],
+    state: State,
+    options: PullOptions,
+) -> int:
+    """给记录补上奥义 / 技能 / 被动：能复用上一版结果就复用，只抓缺失或变了的。"""
+    previous = _previous_abilities(layout, spec)
+    changed = await _changed_ability_ids(client, state)
+    fetched = 0
+    limit = options.ability_limit or len(records)
+    page = spec.ability_page or ""
+    parse = spec.parse_ability_page
+    if parse is None:
+        msg = f"{spec.key} 声明了 ability_page 却没有 parse_ability_page"
+        raise BuildError(msg)
+    ordered = [r for r in records if _as_int(r.get("id")) in changed]
+    ordered += [r for r in records if _as_int(r.get("id")) not in changed]
+    for record in ordered:
+        raw_id = record.get("id")
+        if not isinstance(raw_id, int):
+            continue
+        cached = previous.get(raw_id)
+        has_fresh = bool(record.get("abilities"))
+        if not options.refresh_abilities and raw_id not in changed and cached:
+            record.setdefault("abilities", cached["abilities"])
+            record.setdefault("ability_revid", cached.get("ability_revid", 0))
+            continue
+        if fetched >= limit or (has_fresh and raw_id not in changed):
+            continue
+        parsed = await client.parse_page(page.format(id=raw_id))
+        record["abilities"] = parse(parsed.html)
+        record["ability_revid"] = parsed.revid
+        fetched += 1
+        logger.info(
+            "角色页 %s：奥义 %d / 技能 %d / 被动 %d",
+            raw_id,
+            *_counts(record["abilities"]),
+        )
+    if fetched:
+        state.abilities_cursor = _now()
+    return fetched
+
+
+def _counts(payload: dict[str, list[dict[str, Any]]]) -> tuple[int, int, int]:
+    return (
+        len(payload.get("ougi") or []),
+        len(payload.get("skill") or []),
+        len(payload.get("passive") or []),
+    )
+
+
+def _previous_abilities(
+    layout: BuildLayout, spec: GameSpec
+) -> dict[int, dict[str, Any]]:
+    """上一版 ``records.json`` 里已抓好的能力，用来跨构建复用。"""
+    version = latest_version(layout)
+    if version is None:
+        return {}
+    path = layout.build_dir(version) / spec.record_file
+    if not path.is_file():
+        return {}
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    cache: dict[int, dict[str, Any]] = {}
+    for record in records:
+        raw_id = record.get("id") if isinstance(record, dict) else None
+        abilities = record.get("abilities") if isinstance(record, dict) else None
+        if isinstance(raw_id, int) and abilities:
+            cache[raw_id] = {
+                "abilities": abilities,
+                "ability_revid": record.get("ability_revid", 0),
+            }
+    return cache
+
+
+async def _changed_ability_ids(client: WikiClient, state: State) -> set[int]:
+    """主命名空间里 ``Char/...`` 的改动 → 需要重抓的角色 id。"""
+    if not state.abilities_cursor:
+        return set()
+    changes = await client.recent_changes(since=state.abilities_cursor, namespace=0)
+    ids: set[int] = set()
+    for item in changes:
+        title = str(item.get("title", ""))
+        prefix, _, suffix = title.partition("/")
+        if prefix == "Char" and suffix.isdigit():
+            ids.add(int(suffix))
+    return ids
 
 
 def _record_ids(records: list[dict[str, Any]], spec: GameSpec) -> set[int]:
