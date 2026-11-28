@@ -17,7 +17,7 @@ QQ 开放平台（官方 API）专用的 AI 群聊/私聊机器人。基于 None
 ```bash
 sudo apt install -y ffmpeg   # 视频抽帧依赖
 uv sync
-cp .env.example .env     # 填 AppID/AppSecret、PG、各 API Key
+cp .env.example .env     # 填 AppID/AppSecret、DATABASE_URL、各 API Key
 ./run_bot.sh
 ```
 
@@ -39,13 +39,14 @@ QQ | Bot <AppID> connected
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
 | `BILIBILI_COOKIE` | B 站登录 Cookie（AI 字幕需要；至少 `SESSDATA=...`）|
-| `VIDEO_*` | 视频上限/帧数/模型等，见 `.env.example` |
+| `VIDEO_UNDERSTANDING_ENABLED` | 视频理解总开关：`true` 解析视频（工具 + 后台任务）；其余参数见 `config/video.yaml` |
 | `AUTO_CONVERSATION_ENABLED` | 对话拉起总开关：`true` 自动接话；`false` 只响应 @bot/私聊 |
 
 ## 结构
 
 ```
 config/conversation.yaml  # 对话机制参数（概率/窗口/关键词/judge/会话图）
+config/video.yaml         # 视频上限/抽帧/超时/模型（Cookie 仍在 .env）
 qq_bot/
 ├── platform/           # 端口（Incoming/ReplyTarget）与 QQ 适配器
 ├── chat/               # 一轮对话核心、提示词、落库、用量

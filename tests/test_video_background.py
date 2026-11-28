@@ -62,7 +62,6 @@ def _config() -> SimpleNamespace:
         memory_injection_enabled=False,
         glossary_enabled=False,
         max_context_tokens=4000,
-        video_background_enabled=True,
         reply_typing_delay=False,
         bot_self_id="999",
     )

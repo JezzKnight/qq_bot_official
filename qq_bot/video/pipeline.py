@@ -23,7 +23,7 @@ from qq_bot.services.client_factory import (
 
 from .analyzer import analyze_frames
 from .bilibili import BilibiliError, fetch_meta, fetch_subtitles, resolve_b23
-from .config import VideoConfig
+from .config import VideoConfig, get_video_config
 from .fetcher import VideoFetchError, fetch
 from .frames import VideoFrameError, make_keyframes
 from .source import classify, is_safe_public_url, video_cache_key, video_urls_in_text
@@ -46,7 +46,7 @@ class VideoAgent:
         usage_recorder: Any = None,
         note_store: VideoNoteStore | None = None,
     ) -> None:
-        self.config = config or VideoConfig.from_env()
+        self.config = config or get_video_config()
         raw_model = model or self.config.vision_model or default_model_name()
         self.model = api_model_name(raw_model)
         self.usage_recorder = usage_recorder

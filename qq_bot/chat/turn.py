@@ -61,6 +61,7 @@ from qq_bot.tools import (
     get_tools_schema,
 )
 from qq_bot.tools.search_tool import retry_search
+from qq_bot.video.config import get_video_config
 
 if TYPE_CHECKING:
     from qq_bot.platform.ports import Incoming
@@ -285,7 +286,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     current_images.set(images)
     # 视频不再塞进 media_urls（那会被模型当成 image_url 发出去）；
     # 改成工具上下文 + 一句提示，由主模型决定是否调用 watch_video。
-    video_refs = [ref for ref in incoming.images if ref.kind == "video" and ref.url]
+    raw_video_refs = [ref for ref in incoming.images if ref.kind == "video" and ref.url]
+    video_cfg = get_video_config()
+    video_refs = raw_video_refs if video_cfg.enabled else []
     current_videos.set(video_refs)
     current_call = await memory.preferred_name(uid) if memory is not None else None
     call_attr = f' call="{escape_for_prompt(current_call)}"' if current_call else ""
@@ -295,8 +298,10 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         user_content += (
             "\n[用户发送了视频或视频链接；需要理解视频内容时调用 watch_video 工具]"
         )
+    elif raw_video_refs:
+        user_content += "\n[用户发送了视频，但视频理解功能未开启，无法解析视频内容]"
 
-    if video_refs and getattr(config, "video_background_enabled", True):
+    if video_refs and video_cfg.background_enabled:
         # 视频分析不占用主 turn：先落用户消息、发 ack，再把分析交给后台任务。
         if not is_video_job_active(thread_id or 0, incoming.message_id):
             await _reply_video_ack(incoming.reply)

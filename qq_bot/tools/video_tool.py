@@ -9,6 +9,7 @@ from qq_bot.services import token_usage
 from qq_bot.services.memory_writing import get_memory
 from qq_bot.tools.context import current_videos
 from qq_bot.tools.registry import register_tool
+from qq_bot.video.config import get_video_config
 from qq_bot.video.pipeline import VideoAgent
 
 if TYPE_CHECKING:
@@ -49,6 +50,8 @@ def _pick_current_video() -> MediaRef | str | None:
     },
 )
 async def watch_video(question: str, video: str = "") -> str:
+    if not get_video_config().enabled:
+        return "[视频理解未开启] 当前没有启用视频理解，无法分析视频内容"
     question = (question or "").strip()[:_MAX_QUESTION_CHARS]
     if not question:
         question = "请总结这个视频的内容"

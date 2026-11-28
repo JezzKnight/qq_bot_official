@@ -21,7 +21,7 @@ from qq_bot.platform.reply import send_reply_chunks, split_for_reply
 from qq_bot.services import token_usage
 from qq_bot.services.client_factory import api_model_name, get_client_for_model
 from qq_bot.services.memory_writing import get_memory
-from qq_bot.video.config import VideoConfig
+from qq_bot.video.config import get_video_config
 from qq_bot.video.pipeline import VideoAgent
 
 if TYPE_CHECKING:
@@ -98,7 +98,7 @@ async def _run_video_job(job: VideoJob) -> None:
     note = ""
     answer = ""
     try:
-        config = VideoConfig.from_env()
+        config = get_video_config()
         async with asyncio.timeout(config.job_timeout):
             agent = VideoAgent(
                 config=config,

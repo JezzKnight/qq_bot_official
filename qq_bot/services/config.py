@@ -10,8 +10,8 @@ class AiChatConfig(BaseModel):
     max_context_tokens: int = 16384  # 上下文总 token 上限
 
     # ── 视频处理 ──
-    # 默认后台：先 ack，视频分析和回答在 asyncio.Task 里完成，不阻塞主对话。
-    video_background_enabled: bool = True
+    # 视频理解参数见 config/video.yaml，总开关是 .env 的
+    # VIDEO_UNDERSTANDING_ENABLED；本类不再保留视频字段。
 
     # ── 动态记忆注入 ──
     memory_injection_enabled: bool = True  # 群聊动态注入总开关

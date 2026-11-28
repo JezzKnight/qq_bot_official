@@ -1,0 +1,39 @@
+# ─────────────────────────────────────────────────────────────
+# 视频理解参数（可安全入库：不含密钥）
+# 总开关在 .env 的 VIDEO_UNDERSTANDING_ENABLED；改完重启进程生效。
+# B 站登录 Cookie 属于凭据，仍放在 .env 的 BILIBILI_COOKIE。
+# ─────────────────────────────────────────────────────────────
+
+background:
+  # true=后台任务：先回“我去看看”，分析完再单独回复；
+  # false=阻塞式工具调用（会占住整轮回复）
+  enabled: true
+
+limits:
+  max_duration_sec: 1800   # 视频时长上限；超过仍会抽帧，但会明确提示
+  max_file_mb: 512         # 视频文件大小上限（MB）
+  max_frames: 41           # 最多抽多少帧；优先 scdet 场景帧，不足时均匀补帧
+  subtitle_chars: 6000     # 送给视觉模型的字幕字符上限
+
+frames:
+  width: 768               # 抽帧宽度（像素）
+  scene_threshold: 10      # scdet 场景阈值，越大越不敏感
+
+timeouts:
+  download_sec: 600        # 视频下载超时；慢网络下的 30 分钟视频需要更久
+  ytdlp_sec: 900           # yt-dlp 自身超时
+  job_sec: 1800            # 单个后台视频任务总超时（下载 + 抽帧 + 视觉理解）
+
+vision:
+  # 视频理解模型；留空使用默认模型
+  model: ""
+
+binaries:
+  # 留空自动探测 PATH / .venv/bin；需要指定时填绝对路径
+  ffmpeg: ""
+  ffprobe: ""
+  ytdlp: ""
+
+cookies:
+  # 可选：yt-dlp 的 cookies.txt 路径（B 站/抖音风控时）
+  ytdlp_file: ""
