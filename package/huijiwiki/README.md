@@ -85,6 +85,7 @@ records = json.loads((layout.current_link / spec.record_file).read_text("utf-8")
 `huijiwiki_schema_version`（与主库 `qq_bot` 的 `schema_version` 互不影响）。
 
 - `huijiwiki --game gbf load --ensure-schema` 会先做迁移再灌数据
+- 命令行会自己向上查找 `.env`（`DATABASE_URL` / `S3_*` 不必先 `source`）
 - 已有旧表、没有版本表的库会自动把 `001_init` 标记为已应用（不会重复执行）
 - 加列/改列：新增 `00X_xxx.sql`，不要改历史脚本
 
