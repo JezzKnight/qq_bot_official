@@ -91,7 +91,13 @@ class WikiClient:
         if self._session is None:
             from curl_cffi.requests import Session
 
-            self._session = Session(impersonate=self._impersonate)
+            # 不读环境代理：构建机上的代理一断，整轮抓取都会跟着崩；站点直连即可。
+            try:
+                self._session = Session(
+                    impersonate=self._impersonate, trust_env=False
+                )
+            except TypeError:  # 旧版 curl_cffi 没有 trust_env 参数
+                self._session = Session(impersonate=self._impersonate)
         return self._session
 
     async def _throttle(self) -> None:

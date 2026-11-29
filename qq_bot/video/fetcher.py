@@ -64,7 +64,8 @@ async def download_direct(
                         raise VideoFetchError(msg)
                     fh.write(chunk)
     except httpx.HTTPError as exc:
-        msg = f"视频下载失败: {type(exc).__name__}"
+        host = httpx.URL(url).host
+        msg = f"视频下载失败（{host}）: {type(exc).__name__}: {exc}"
         raise VideoFetchError(msg) from exc
     finally:
         if total == 0 and dest.exists():
@@ -112,6 +113,8 @@ async def _run_ytdlp(url: str, dest_dir: Path, config: VideoConfig) -> str:
     template = str(dest_dir / "source.%(ext)s")
     cmd = [
         binary,
+        # 云主机 IPv6 常不可路由，强制 IPv4，避免 yt-dlp 在 v6 上反复重连
+        "--force-ipv4",
         "--no-playlist",
         "--no-warnings",
         "--no-progress",
@@ -218,10 +221,13 @@ async def fetch(
     await asyncio.to_thread(dest_dir.mkdir, parents=True, exist_ok=True)
     if source.platform == "direct" and not source.url.lower().endswith(".m3u8"):
         timeout = httpx.Timeout(config.download_timeout)
+        # local_address 固定 IPv4：云主机常没有 IPv6 路由，而 QQ 图床/CDN 会返回 AAAA，
+        # 走 v6 会一路卡到超时（表现为“视频下载失败: ConnectTimeout”）。
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
             trust_env=False,
+            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
         ) as client:
             return await download_direct(
                 source.url,
