@@ -156,8 +156,10 @@ async def pull(
         changed.append(key)
         records[key] = spec.parse_page(key, payload)
 
-    fetched_abilities = 0
     ability_key = spec.ability_catalog
+    if not opts.with_abilities and ability_key and not opts.dry_run:
+        _apply_ability_cache(layout, spec, records[ability_key])
+    fetched_abilities = 0
     if opts.with_abilities and ability_key and spec.ability_page and not opts.dry_run:
         fetched_abilities = await _fill_abilities(
             client, layout, spec, records[ability_key], state, opts
@@ -320,6 +322,27 @@ def _read_ability_cache(path: Path) -> dict[int, dict[str, Any]]:
                 "ability_revid": record.get("ability_revid", 0),
             }
     return cache
+
+
+def _apply_ability_cache(
+    layout: BuildLayout, spec: GameSpec, records: list[dict[str, Any]]
+) -> None:
+    """本轮不抓角色页时，把历史版本里的技能补回记录，避免整表重灌清空技能。"""
+    cache = _previous_abilities(layout, spec, spec.ability_catalog or "characters")
+    if not cache:
+        return
+    restored = 0
+    for record in records:
+        raw_id = record.get("id")
+        if not isinstance(raw_id, int) or record.get("abilities"):
+            continue
+        cached = cache.get(raw_id)
+        if cached:
+            record["abilities"] = cached["abilities"]
+            record["ability_revid"] = cached.get("ability_revid", 0)
+            restored += 1
+    if restored:
+        logger.info("从历史版本补回 %d 个角色的技能数据", restored)
 
 
 async def _changed_ability_ids(client: WikiClient, state: State) -> set[int]:

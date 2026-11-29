@@ -504,6 +504,8 @@ async def load_catalog(
     abilities = [
         row for record in records if _has_id(record) for row in _ability_rows(record)
     ]
+    # 输入里一个技能都没有时（例如只拉表的轻量构建），不动库里的技能，避免误清空
+    carries_abilities = bool(abilities) or any("abilities" in r for r in records)
     async with pool.acquire() as conn, conn.transaction():
         if characters:
             await conn.executemany(_UPSERT_CHARACTER, characters)
@@ -513,9 +515,12 @@ async def load_catalog(
                 "WHERE NOT (character_id = ANY($1::bigint[]))",
                 ids,
             )
-            await conn.execute(
-                "DELETE FROM gbf_ability WHERE character_id = ANY($1::bigint[])", ids
-            )
+            if carries_abilities:
+                await conn.execute(
+                    "DELETE FROM gbf_ability "
+                    "WHERE character_id = ANY($1::bigint[])",
+                    ids,
+                )
         else:
             deleted = await conn.execute("DELETE FROM gbf_character")
         if abilities:
