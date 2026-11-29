@@ -136,7 +136,7 @@ async def test_load_build_reads_current_version(pool, tmp_path) -> None:
     layout.ensure_dirs()
     build = layout.build_dir("V1")
     build.mkdir(parents=True)
-    (build / "records.json").write_text(
+    (build / "characters.json").write_text(
         json.dumps([_record(7, "丁")], ensure_ascii=False), encoding="utf-8"
     )
     (build / "manifest.json").write_text(

@@ -9,7 +9,9 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from qq_bot.services import gbf_refresh
+from huijiwiki import BuildLayout, get_game
+
+from qq_bot.services import gbf_config, gbf_refresh
 
 
 def test_enabled_default_true(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,3 +68,22 @@ async def test_start_and_stop(monkeypatch: pytest.MonkeyPatch) -> None:
     assert gbf_refresh._state.task is not None
     gbf_refresh.stop_gbf_refresh()
     assert gbf_refresh._state.task is None
+
+
+def test_open_store_disabled_by_default(tmp_path: Path) -> None:
+    config = gbf_config.GbfConfig()
+    layout = BuildLayout(root=tmp_path / "gbf", spec=get_game("gbf"))
+    assert gbf_refresh._open_store(config, layout) is None
+
+
+def test_open_store_builds_s3_store(tmp_path: Path) -> None:
+    config = gbf_config.GbfConfig(
+        storage_backend="s3",
+        s3_endpoint="http://127.0.0.1:9000",
+        s3_bucket="game",
+        s3_region="us-east-1",
+        s3_prefix="gbf",
+    )
+    layout = BuildLayout(root=tmp_path / "gbf", spec=get_game("gbf"))
+    store = gbf_refresh._open_store(config, layout)
+    assert store is not None

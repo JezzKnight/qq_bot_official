@@ -1,14 +1,15 @@
-"""通用增量构建：探测 → 抓表 → 抓缩略图 → 版本化产物。
+"""通用增量构建：探测 → 抓表 → 抓缩略图（可上传对象存储）→ 版本化产物。
 
 更新策略：
 - 数据表用 MediaWiki ``recentchanges``（只看 Data 命名空间）做探测，一次请求
   就能知道哪些页变了；再对变了的页发 ``If-Modified-Since`` 条件请求，没变 304。
 - 图片按文件名枚举（``allimages&aiprefix=...``），只下本地还没有的，游标存在
-  ``state.json``，可以随时中断续跑。
+  ``state.json``，可以随时中断续跑；配了对象存储就「抓到一张传一张」。
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -18,15 +19,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from huijiwiki.adapter import GameSpec, ImageItem, ImageRule
+from huijiwiki.adapter import CatalogSpec, GameSpec, ImageItem, ImageRule
 from huijiwiki.client import HTTP_NOT_MODIFIED
 from huijiwiki.config import KEEP_BUILDS, BuildLayout
-from huijiwiki.state import PageState, State
+from huijiwiki.state import ImageProgress, PageState, State
+from huijiwiki.storage import ObjectStore, StorageError, content_type_for
 
 if TYPE_CHECKING:
     from huijiwiki.client import WikiClient
 
 logger = logging.getLogger(__name__)
+
+#: 一次最多并发挂起多少张待上传图片
+_UPLOAD_BATCH = 16
 
 
 class BuildError(RuntimeError):
@@ -67,24 +72,33 @@ class PullOptions:
     #: 无视缓存，重新抓已抓过的角色页
     refresh_abilities: bool = False
     dry_run: bool = False
+    #: 抓到的新图同时上传到该存储（None 表示只落本地）
+    upload: ObjectStore | None = None
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class PullResult:
     """一次 pull 的结果摘要。"""
 
     version: str = ""
-    records: int = 0
+    counts: dict[str, int] = field(default_factory=dict)
     thumbs: int = 0
+    uploaded: int = 0
     abilities: int = 0
     changed_pages: list[str] = field(default_factory=list)
     dry_run: bool = False
 
+    @property
+    def records(self) -> int:
+        return sum(self.counts.values())
+
     def describe(self) -> str:
         prefix = "（dry-run）" if self.dry_run else ""
+        detail = "、".join(f"{key} {value}" for key, value in self.counts.items())
         return (
-            f"{prefix}记录 {self.records} 条、缩略图 {self.thumbs} 张、"
-            f"角色页 {self.abilities} 个、版本 {self.version or '-'}"
+            f"{prefix}记录 {self.records} 条（{detail}）、缩略图 {self.thumbs} 张、"
+            f"上传 {self.uploaded} 张、角色页 {self.abilities} 个、"
+            f"版本 {self.version or '-'}"
         )
 
 
@@ -99,7 +113,9 @@ async def check(client: WikiClient, layout: BuildLayout, spec: GameSpec) -> Chec
         since=state.rc_cursor, namespace=spec.namespace
     )
     titles = {str(item.get("title", "")) for item in changes}
-    stale = [key for key, page in spec.pages.items() if page in titles]
+    stale = [
+        key for key, catalog in spec.catalogs.items() if catalog.table_page in titles
+    ]
     checked_at = _now()
     if changes:
         state.rc_cursor = str(changes[-1].get("timestamp") or state.rc_cursor or "")
@@ -121,40 +137,53 @@ async def pull(
     """抓取变化的数据表与缩略图，产出新版本。"""
     opts = options or PullOptions()
     layout.ensure_dirs()
+    _migrate_legacy_thumbs(layout, spec)
     state = State.load(layout.state_file)
-    payloads, fetched, changed = await _fetch_pages(
-        client, layout, spec, state, force=opts.force
-    )
 
-    records: list[dict[str, Any]] = []
-    for key, payload in payloads.items():
-        records.extend(spec.parse_page(key, payload))
-    ids = _record_ids(records, spec)
-
-    fetched_abilities = 0
-    if opts.with_abilities and spec.ability_page and not opts.dry_run:
-        fetched_abilities = await _fill_abilities(
-            client, layout, spec, records, state, opts
-        )
-
-    thumbs = 0
-    if opts.with_images and spec.image_rule is not None:
-        thumbs = await _pull_images(
+    records: dict[str, list[dict[str, Any]]] = {}
+    fetched: dict[str, PageState] = {}
+    changed: list[str] = []
+    for key, catalog in spec.catalogs.items():
+        payload, page_state = await _fetch_page(
             client,
             layout,
-            spec,
-            state,
-            ids,
-            limit=opts.image_limit,
-            refresh=opts.refresh_images,
+            key,
+            catalog.table_page,
+            state.pages.get(key),
+            force=opts.force,
+        )
+        fetched[key] = page_state
+        changed.append(key)
+        records[key] = spec.parse_page(key, payload)
+
+    fetched_abilities = 0
+    ability_key = spec.ability_catalog
+    if opts.with_abilities and ability_key and spec.ability_page and not opts.dry_run:
+        fetched_abilities = await _fill_abilities(
+            client, layout, spec, records[ability_key], state, opts
         )
 
+    thumbs: dict[str, int] = {}
+    uploaded = 0
+    if opts.with_images and opts.image_limit > 0:
+        for key, catalog in spec.catalogs.items():
+            if catalog.image_rule is None:
+                continue
+            ids = _record_ids(records[key], catalog.record_id_field)
+            saved, sent = await _pull_images(
+                client, layout, catalog, state, ids, opts, upload=opts.upload
+            )
+            thumbs[key] = saved
+            uploaded += sent
+
     version = _now()
+    counts = {key: len(value) for key, value in records.items()}
     if opts.dry_run:
         return PullResult(
             version=version,
-            records=len(records),
-            thumbs=thumbs,
+            counts=counts,
+            thumbs=sum(thumbs.values()),
+            uploaded=uploaded,
             abilities=fetched_abilities,
             changed_pages=changed,
             dry_run=True,
@@ -162,17 +191,19 @@ async def pull(
 
     build = layout.build_dir(version)
     build.mkdir(parents=True, exist_ok=True)
-    _write_json(build / spec.record_file, records)
+    for key, catalog in spec.catalogs.items():
+        _write_json(build / catalog.record_file, records[key])
     manifest = {
         "version": version,
         "game": spec.key,
         "built_at": version,
-        "records": len(records),
-        "thumbs_downloaded": thumbs,
+        "counts": counts,
+        "thumbs_downloaded": sum(thumbs.values()),
+        "thumbs_uploaded": uploaded,
         "abilities_fetched": fetched_abilities,
         "pages": {
             key: {
-                "page": spec.pages[key],
+                "page": spec.catalogs[key].table_page,
                 "last_modified": page.last_modified,
                 "sha1": page.sha1,
             }
@@ -189,8 +220,9 @@ async def pull(
     promote(layout, version)
     return PullResult(
         version=version,
-        records=len(records),
-        thumbs=thumbs,
+        counts=counts,
+        thumbs=sum(thumbs.values()),
+        uploaded=uploaded,
         abilities=fetched_abilities,
         changed_pages=changed,
     )
@@ -205,7 +237,7 @@ async def _fill_abilities(  # noqa: PLR0913, PLR0917 - 分步函数，参数顺�
     options: PullOptions,
 ) -> int:
     """给记录补上奥义 / 技能 / 被动：能复用上一版结果就复用，只抓缺失或变了的。"""
-    previous = _previous_abilities(layout, spec)
+    previous = _previous_abilities(layout, spec, spec.ability_catalog or "characters")
     changed = await _changed_ability_ids(client, state)
     fetched = 0
     limit = options.ability_limit or len(records)
@@ -251,23 +283,37 @@ def _counts(payload: dict[str, list[dict[str, Any]]]) -> tuple[int, int, int]:
 
 
 def _previous_abilities(
-    layout: BuildLayout, spec: GameSpec
+    layout: BuildLayout, spec: GameSpec, catalog: str
 ) -> dict[int, dict[str, Any]]:
-    """上一版 ``records.json`` 里已抓好的能力，用来跨构建复用。"""
-    version = latest_version(layout)
-    if version is None:
+    """从最近的带能力数据的旧版本里取缓存，避免重复抓 1000 多个角色页。"""
+    directory = layout.builds_dir
+    if not directory.is_dir():
         return {}
-    path = layout.build_dir(version) / spec.record_file
-    if not path.is_file():
-        return {}
+    record_file = spec.catalogs[catalog].record_file
+    for build in sorted((d for d in directory.iterdir() if d.is_dir()), reverse=True):
+        path = build / record_file
+        if not path.is_file():
+            # 旧版产物（单目录时代）叫 records.json
+            path = build / "records.json"
+        if not path.is_file():
+            continue
+        cache = _read_ability_cache(path)
+        if cache:
+            return cache
+    return {}
+
+
+def _read_ability_cache(path: Path) -> dict[int, dict[str, Any]]:
     try:
         records = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return {}
     cache: dict[int, dict[str, Any]] = {}
     for record in records:
-        raw_id = record.get("id") if isinstance(record, dict) else None
-        abilities = record.get("abilities") if isinstance(record, dict) else None
+        if not isinstance(record, dict):
+            continue
+        raw_id = record.get("id")
+        abilities = record.get("abilities")
         if isinstance(raw_id, int) and abilities:
             cache[raw_id] = {
                 "abilities": abilities,
@@ -290,37 +336,15 @@ async def _changed_ability_ids(client: WikiClient, state: State) -> set[int]:
     return ids
 
 
-def _record_ids(records: list[dict[str, Any]], spec: GameSpec) -> set[int]:
+def _record_ids(records: list[dict[str, Any]], field: str) -> set[int]:
     ids: set[int] = set()
     for record in records:
-        raw = record.get(spec.record_id_field)
+        raw = record.get(field)
         if isinstance(raw, int):
             ids.add(raw)
         elif isinstance(raw, str) and raw.isdigit():
             ids.add(int(raw))
     return ids
-
-
-async def _fetch_pages(
-    client: WikiClient,
-    layout: BuildLayout,
-    spec: GameSpec,
-    state: State,
-    *,
-    force: bool,
-) -> tuple[dict[str, bytes], dict[str, PageState], list[str]]:
-    """按需抓数据表原文：未变动的读本地缓存，变动的走条件请求。"""
-    payloads: dict[str, bytes] = {}
-    fetched: dict[str, PageState] = {}
-    changed: list[str] = []
-    for key, page in spec.pages.items():
-        payload, page_state = await _fetch_page(
-            client, layout, key, page, state.pages.get(key), force=force
-        )
-        payloads[key] = payload
-        fetched[key] = page_state
-        changed.append(key)
-    return payloads, fetched, changed
 
 
 async def _fetch_page(  # noqa: PLR0913 - 分步函数，参数顺序固定
@@ -354,49 +378,68 @@ async def _fetch_page(  # noqa: PLR0913 - 分步函数，参数顺序固定
     )
 
 
-async def _pull_images(  # noqa: PLR0913 - 分步函数，参数顺序固定
+async def _pull_images(  # noqa: PLR0913, PLR0917 - 分步函数，参数顺序固定
     client: WikiClient,
     layout: BuildLayout,
-    spec: GameSpec,
+    catalog: CatalogSpec,
     state: State,
     known_ids: set[int],
+    options: PullOptions,
     *,
-    limit: int,
-    refresh: bool,
-) -> int:
-    rule = spec.image_rule
-    if rule is None or limit <= 0:
-        return 0
-    if state.images_complete and not refresh:
-        logger.info("缩略图此前已枚举完成，跳过（--refresh-images 可重扫）")
-        return 0
-    layout.thumbs_dir.mkdir(parents=True, exist_ok=True)
-    if refresh:
-        state.images_last = None
-        state.images_complete = False
-    saved, scanned, cursor = await _download_new(
-        client, layout, rule, known_ids, start=state.images_last, limit=limit
+    upload: ObjectStore | None,
+) -> tuple[int, int]:
+    """按 catalog 枚举并下载缺失缩略图，返回 (新下载, 已上传)。"""
+    rule = catalog.image_rule
+    if rule is None or options.image_limit <= 0:
+        return 0, 0
+    progress = state.images.setdefault(catalog.key, ImageProgress())
+    if progress.complete and not options.refresh_images:
+        logger.info("%s：缩略图此前已枚举完成，跳过", catalog.key)
+        return 0, 0
+    if options.refresh_images:
+        progress.last = None
+        progress.complete = False
+    target_dir = layout.thumbs_dir_for(catalog.key)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    saved, sent, scanned, cursor = await _download_new(
+        client,
+        target_dir,
+        rule,
+        known_ids,
+        start=progress.last,
+        limit=options.image_limit,
+        upload=upload,
+        upload_prefix=catalog.key,
     )
-    state.images_last = cursor
+    progress.last = cursor
     if cursor is None:
-        state.images_complete = True
-    logger.info("缩略图：扫描 %d 张，新下载 %d 张", scanned, saved)
-    return saved
+        progress.complete = True
+    logger.info(
+        "%s：扫描 %d 张，新下载 %d 张，上传 %d 张", catalog.key, scanned, saved, sent
+    )
+    return saved, sent
 
 
-async def _download_new(  # noqa: PLR0913 - 分步函数，参数顺序固定
+async def _download_new(  # noqa: C901, PLR0913 - 分步函数，参数顺序固定
     client: WikiClient,
-    layout: BuildLayout,
+    target_dir: Path,
     rule: ImageRule,
     known_ids: set[int],
     *,
     start: str | None,
     limit: int,
-) -> tuple[int, int, str | None]:
-    """从 ``start`` 起枚举并下载缺失的缩略图，返回 (新增, 扫描, 下一游标)。"""
+    upload: ObjectStore | None,
+    upload_prefix: str,
+) -> tuple[int, int, int, str | None]:
+    """从 ``start`` 起枚举并下载缺失的缩略图。
+
+    返回 (新增下载, 已上传, 扫描, 下一游标)；游标为 None 表示扫完了。
+    """
     saved = 0
+    sent = 0
     scanned = 0
     cursor = start or rule.prefix
+    pending: list[asyncio.Task[int]] = []
     while saved < limit:
         items, cursor = await client.all_images(
             prefix=rule.prefix, start=cursor, limit=50
@@ -408,23 +451,106 @@ async def _download_new(  # noqa: PLR0913 - 分步函数，参数顺序固定
             planned = _plan_image(item, rule, known_ids)
             if planned is None:
                 continue
-            saved += await _download_one(client, layout, planned)
+            data = await _download_one(client, target_dir, planned)
+            if data is None:
+                continue
+            saved += 1
+            if upload is not None:
+                pending.append(
+                    asyncio.create_task(
+                        _upload_one(upload, upload_prefix, planned.local_name, data)
+                    )
+                )
+                if len(pending) >= _UPLOAD_BATCH:
+                    sent += sum(await asyncio.gather(*pending))
+                    pending.clear()
             if saved >= limit:
                 break
         if cursor is None:
             break
-    return saved, scanned, cursor
+    if pending:
+        sent += sum(await asyncio.gather(*pending))
+    return saved, sent, scanned, cursor
 
 
 async def _download_one(
-    client: WikiClient, layout: BuildLayout, item: ImageItem
-) -> int:
-    target = layout.thumbs_dir / item.local_name
+    client: WikiClient, target_dir: Path, item: ImageItem
+) -> bytes | None:
+    """下载一张图；已存在则跳过并返回 None。"""
+    target = target_dir / item.local_name
     if target.exists():
-        return 0
+        return None
+    data = await client.download_image(item.url)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(await client.download_image(item.url))
+    target.write_bytes(data)
+    return data
+
+
+async def _upload_one(
+    store: ObjectStore, prefix: str, local_name: str, data: bytes
+) -> int:
+    """上传一张缩略图；失败只告警（留给后续 sync 补传），不打断整个构建。"""
+    key = f"{prefix}/M_{local_name}"
+    try:
+        await store.put(key, data, content_type=content_type_for(key))
+    except StorageError as exc:
+        logger.warning("上传失败，留给 sync 补传：%s（%s）", key, exc)
+        return 0
     return 1
+
+
+async def sync_images(  # noqa: PLR0913 - 同步接口，参数已尽量收敛
+    store: ObjectStore,
+    layout: BuildLayout,
+    spec: GameSpec,
+    *,
+    catalog: str | None = None,
+    dry_run: bool = False,
+    concurrency: int = 8,
+) -> dict[str, int]:
+    """把本地已有的缩略图补齐到对象存储（一次性迁移与人工兜底都用它）。"""
+    result: dict[str, int] = {}
+    for key, catalog_spec in spec.catalogs.items():
+        if catalog is not None and key != catalog:
+            continue
+        if catalog_spec.image_rule is None:
+            continue
+        target_dir = layout.thumbs_dir_for(key)
+        if not target_dir.is_dir():
+            result[key] = 0
+            continue
+        local_names = sorted(p.name for p in target_dir.iterdir() if p.is_file())
+        remote = set(await store.list(f"{key}/"))
+        missing = [name for name in local_names if f"{key}/M_{name}" not in remote]
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def push(
+            name: str,
+            *,
+            key: str = key,
+            sem: asyncio.Semaphore = sem,
+            target_dir: Path = target_dir,
+        ) -> int:
+            if dry_run:
+                return 1
+            data = (target_dir / name).read_bytes()
+            async with sem:
+                return await _upload_one(store, key, name, data)
+
+        sent = (
+            sum(await asyncio.gather(*(push(name) for name in missing)))
+            if missing
+            else 0
+        )
+        logger.info(
+            "%s：本地 %d 张，远端缺失 %d 张，已上传 %d 张",
+            key,
+            len(local_names),
+            len(missing),
+            sent,
+        )
+        result[key] = sent
+    return result
 
 
 def _plan_image(
@@ -463,6 +589,44 @@ def _write_json(path: Path, payload: Any) -> None:
     tmp.replace(path)
 
 
+def _migrate_legacy_thumbs(layout: BuildLayout, spec: GameSpec) -> None:
+    """把旧版扁平的 thumbs/*.jpg 按文件名规则挪进各自 catalog 目录。"""
+    root = layout.thumbs_dir
+    if not root.is_dir():
+        return
+    rules = {
+        catalog.key: catalog.image_rule
+        for catalog in spec.catalogs.values()
+        if catalog.image_rule is not None
+    }
+    prefix_digits = {
+        catalog.key: catalog.image_prefix.removeprefix("M_")
+        for catalog in spec.catalogs.values()
+    }
+    moved = 0
+    for path in root.iterdir():
+        if not path.is_file() or not path.name.endswith(".jpg"):
+            continue
+        for key, rule in rules.items():
+            match = rule.pattern.match(f"M_{path.name}")
+            if match is None:
+                continue
+            digits = prefix_digits.get(key, "")
+            if digits and not path.name.startswith(digits):
+                continue
+            target_dir = layout.thumbs_dir_for(key)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir / path.name
+            if not target.exists():
+                path.replace(target)
+                moved += 1
+            else:
+                path.unlink()
+            break
+    if moved:
+        logger.info("迁移旧缩略图 %d 张到按目录结构", moved)
+
+
 def _prune_builds(layout: BuildLayout, state: State) -> None:
     keep = set(state.builds)
     for directory in layout.builds_dir.iterdir():
@@ -473,7 +637,7 @@ def _prune_builds(layout: BuildLayout, state: State) -> None:
 def promote(layout: BuildLayout, version: str) -> None:
     """把 ``current`` 原子地切到指定版本。"""
     directory = layout.build_dir(version)
-    if not directory.is_dir() or not list(directory.glob("records.json")):
+    if not directory.is_dir() or not list(directory.glob("*.json")):
         msg = f"版本不存在或不完整：{version}"
         raise BuildError(msg)
     target = layout.current_link
@@ -492,37 +656,57 @@ def latest_version(layout: BuildLayout) -> str | None:
     return builds[-1] if builds else None
 
 
-def _missing_thumbs(layout: BuildLayout, ids: list[int]) -> list[int]:
-    covered: set[int] = set()
-    if layout.thumbs_dir.is_dir():
-        for path in layout.thumbs_dir.iterdir():
-            prefix = path.name.split("_", 1)[0]
-            if prefix.isdigit():
-                covered.add(int(prefix))
-    return sorted(set(ids) - covered)
-
-
-def verify(layout: BuildLayout, version: str | None = None) -> dict[str, Any]:
-    """校验某个版本是否完整，并统计缩略图缺口。"""
+def verify(
+    layout: BuildLayout, spec: GameSpec, version: str | None = None
+) -> dict[str, Any]:
+    """校验某个版本是否完整，并统计各 catalog 的缩略图缺口。"""
     chosen = version or latest_version(layout)
     if chosen is None:
         msg = "还没有任何构建版本"
         raise BuildError(msg)
     directory = layout.build_dir(chosen)
-    record_files = list(directory.glob("records.json")) if directory.is_dir() else []
-    if not record_files:
-        msg = f"版本不存在或不完整：{chosen}"
+    if not directory.is_dir():
+        msg = f"版本不存在：{chosen}"
         raise BuildError(msg)
-    records = json.loads(record_files[0].read_text(encoding="utf-8"))
-    ids = [
-        int(item["id"])
-        for item in records
-        if isinstance(item, dict) and str(item.get("id", "")).isdigit()
-    ]
-    missing = _missing_thumbs(layout, ids)
+    catalog_counts: dict[str, int] = {}
+    thumb_gaps: dict[str, list[int]] = {}
+    for key, catalog in spec.catalogs.items():
+        path = directory / catalog.record_file
+        if not path.is_file():
+            msg = f"版本缺少 {catalog.record_file}：{chosen}"
+            raise BuildError(msg)
+        records = json.loads(path.read_text(encoding="utf-8"))
+        ids = [
+            int(item["id"])
+            for item in records
+            if isinstance(item, dict) and str(item.get("id", "")).isdigit()
+        ]
+        catalog_counts[key] = len(records)
+        thumb_gaps[key] = _missing_thumbs(layout, key, catalog, ids)
+    total = sum(len(v) for v in thumb_gaps.values())
     return {
         "version": chosen,
-        "records": len(records),
-        "missing_thumbs": len(missing),
-        "missing_ids": missing[:50],
+        "counts": catalog_counts,
+        "thumb_files": sum(
+            1
+            for key in thumb_gaps
+            if layout.thumbs_dir_for(key).is_dir()
+            for _ in layout.thumbs_dir_for(key).iterdir()
+        ),
+        "missing_thumbs": total,
+        "missing_by_catalog": {key: len(v) for key, v in thumb_gaps.items()},
     }
+
+
+def _missing_thumbs(
+    layout: BuildLayout, key: str, catalog: CatalogSpec, ids: list[int]
+) -> list[int]:
+    covered: set[int] = set()
+    directory = layout.thumbs_dir_for(key)
+    if directory.is_dir():
+        for path in directory.iterdir():
+            rule = catalog.image_rule
+            match = rule.pattern.match(f"M_{path.name}") if rule else None
+            if match is not None:
+                covered.add(catalog.image_rule.id_from_match(match))
+    return sorted(set(ids) - covered)

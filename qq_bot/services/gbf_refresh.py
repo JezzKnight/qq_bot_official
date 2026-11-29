@@ -20,7 +20,16 @@ import logging
 import random
 from typing import TYPE_CHECKING, Any
 
-from huijiwiki import BuildLayout, PullOptions, WikiClient, get_game, refresh_once
+from huijiwiki import (
+    BuildLayout,
+    PullOptions,
+    StorageSettings,
+    WikiClient,
+    get_game,
+    open_store,
+    refresh_once,
+    sync_images,
+)
 from huijiwiki.db import ensure_schema, load_build
 
 from qq_bot.services.gbf_config import reload_gbf_config
@@ -28,6 +37,8 @@ from qq_bot.services.memory_writing import get_memory
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from qq_bot.services.gbf_config import GbfConfig
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +55,24 @@ _state = _State()
 def _config():
     """读最新配置（yaml + 环境变量），供启动与每轮循环使用。"""
     return reload_gbf_config()
+
+
+def _open_store(config: GbfConfig, layout: BuildLayout):
+    """按配置打开对象存储；没启用就返回 None。"""
+    if not config.storage_enabled:
+        return None
+    settings = StorageSettings(
+        backend=config.storage_backend,
+        endpoint=config.s3_endpoint,
+        bucket=config.s3_bucket,
+        region=config.s3_region,
+        prefix=config.s3_prefix,
+    )
+    try:
+        return open_store(settings, local_root=layout.thumbs_dir)
+    except Exception:  # 存储配错不应该拖垮刷新的数据部分
+        logger.exception("对象存储配置不可用，本轮只落本地")
+        return None
 
 
 def refresh_enabled() -> bool:
@@ -79,19 +108,24 @@ async def refresh_and_load() -> dict[str, Any] | None:
         return None
 
     spec = get_game("gbf")
+    config = _config()
+    store = _open_store(config, layout)
     client = WikiClient(spec)
     try:
         version = await refresh_once(
             client,
             layout,
             spec,
-            PullOptions(with_abilities=True, image_limit=50),
+            PullOptions(with_abilities=True, image_limit=50, upload=store),
         )
     finally:
         await client.aclose()
     if version is None:
         return None
 
+    if store is not None:
+        # 首次接入或本地遗留的图，补传一次；之后每轮只传新抓到的
+        await sync_images(store, layout, spec)
     await ensure_schema(repo.pool)
     stats = await load_build(repo.pool, layout, version)
     logger.info(
@@ -104,6 +138,8 @@ async def refresh_and_load() -> dict[str, Any] | None:
         "version": version,
         "characters": stats.characters,
         "abilities": stats.abilities,
+        "weapons": stats.weapons,
+        "summons": stats.summons,
     }
 
 

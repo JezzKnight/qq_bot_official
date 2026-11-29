@@ -40,6 +40,17 @@ class GbfConfig:
     enabled: bool = True
     interval_hours: float = _DEFAULT_INTERVAL_HOURS
     data_dir: Path = Path(_DEFAULT_DATA_DIR)
+    #: 图片资产放哪：local=只在本地 thumbs/，s3=同时传到对象存储
+    storage_backend: str = "local"
+    s3_endpoint: str = ""
+    s3_bucket: str = ""
+    s3_region: str = ""
+    s3_prefix: str = ""
+
+    @property
+    def storage_enabled(self) -> bool:
+        """是否启用对象存储。"""
+        return self.storage_backend == "s3"
 
 
 def _resolve_path(path: str | Path | None) -> Path:
@@ -138,7 +149,49 @@ def load_gbf_config(path: str | Path | None = None) -> GbfConfig:
     env_dir = os.getenv(ENV_DATA_DIR, "").strip()
     data_dir = _resolve_dir(env_dir or data_dir_raw)
 
-    return GbfConfig(enabled=enabled, interval_hours=interval, data_dir=data_dir)
+    storage = _parse_storage(data)
+    return GbfConfig(
+        enabled=enabled,
+        interval_hours=interval,
+        data_dir=data_dir,
+        storage_backend=storage.backend,
+        s3_endpoint=storage.endpoint,
+        s3_bucket=storage.bucket,
+        s3_region=storage.region,
+        s3_prefix=storage.prefix,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Storage:
+    backend: str = "local"
+    endpoint: str = ""
+    bucket: str = ""
+    region: str = ""
+    prefix: str = ""
+
+
+def _parse_storage(data: dict[str, Any]) -> _Storage:
+    """解析 storage 段；环境变量 S3_ENDPOINT/S3_BUCKET/S3_REGION/S3_PREFIX 可覆盖。"""
+    section = data.get("storage") or {}
+    if not isinstance(section, dict):
+        msg = "config/gbf.yaml 的 storage 必须是映射（mapping）"
+        raise GbfConfigError(msg)
+    s3 = section.get("s3") or {}
+    if not isinstance(s3, dict):
+        msg = "config/gbf.yaml 的 storage.s3 必须是映射（mapping）"
+        raise GbfConfigError(msg)
+    backend = str(section.get("backend", "local")).strip().lower() or "local"
+    if backend not in {"local", "s3"}:
+        msg = f"config/gbf.yaml 的 storage.backend 只能是 local 或 s3: {backend!r}"
+        raise GbfConfigError(msg)
+    return _Storage(
+        backend=backend,
+        endpoint=str(os.getenv("S3_ENDPOINT", "") or s3.get("endpoint", "")).strip(),
+        bucket=str(os.getenv("S3_BUCKET", "") or s3.get("bucket", "")).strip(),
+        region=str(os.getenv("S3_REGION", "") or s3.get("region", "")).strip(),
+        prefix=str(os.getenv("S3_PREFIX", "") or s3.get("prefix", "")).strip(),
+    )
 
 
 class _State:

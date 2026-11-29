@@ -18,7 +18,7 @@ dependencies = [
     # 视频工具：B 站/抖音页面解析与下载
     "yt-dlp>=2025.1.0",
     # 数据供应：两个平台客户端各自声明自己的抓取依赖
-    "huijiwiki",
+    "huijiwiki[db,s3]",
     "gamekee",
 ]
 

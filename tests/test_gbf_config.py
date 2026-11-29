@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from qq_bot.services import gbf_config
 from qq_bot.services.gbf_config import GbfConfigError, load_gbf_config
 
 if TYPE_CHECKING:
@@ -72,3 +73,30 @@ def test_yaml_top_level_must_be_mapping(tmp_path: Path) -> None:
     path = _write(tmp_path / "gbf.yaml", "- a\n- b\n")
     with pytest.raises(GbfConfigError):
         load_gbf_config(path)
+
+
+def test_storage_s3_parsed(tmp_path: Path) -> None:
+    path = tmp_path / "gbf.yaml"
+    path.write_text(
+        "storage:\n"
+        "  backend: s3\n"
+        "  s3:\n"
+        "    endpoint: http://127.0.0.1:9000\n"
+        "    bucket: game\n"
+        "    region: us-east-1\n"
+        "    prefix: gbf\n",
+        encoding="utf-8",
+    )
+    config = gbf_config.load_gbf_config(path)
+    assert config.storage_enabled is True
+    assert config.storage_backend == "s3"
+    assert config.s3_endpoint == "http://127.0.0.1:9000"
+    assert config.s3_bucket == "game"
+    assert config.s3_prefix == "gbf"
+
+
+def test_unknown_storage_backend_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "gbf.yaml"
+    path.write_text("storage:\n  backend: ftp\n", encoding="utf-8")
+    with pytest.raises(gbf_config.GbfConfigError, match=r"storage\.backend"):
+        gbf_config.load_gbf_config(path)

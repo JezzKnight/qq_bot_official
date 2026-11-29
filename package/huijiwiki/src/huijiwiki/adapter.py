@@ -1,7 +1,8 @@
 """游戏适配器：平台层与具体游戏之间的契约。
 
-平台层只认 ``GameSpec``：它声明站点、数据页、解析函数与缩略图规则。
-新增游戏 = 新增一个 ``GameSpec`` 实例 + 注册。
+平台层只认 ``GameSpec``：一个游戏由若干「数据目录（catalog）」组成，
+每个 catalog 是一张 tabx 数据表 + 一条记录 id 规则 + 一套缩略图规则。
+新增游戏 = 新增一个 ``GameSpec`` 实例 + 注册；新增一类数据 = 加一个 catalog。
 """
 
 from __future__ import annotations
@@ -41,23 +42,34 @@ class ImageItem:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogSpec:
+    """一类数据：一张数据表 + 一类记录 + 一套缩略图。"""
+
+    key: str
+    table_page: str
+    #: 产物文件名（版本目录下），如 ``characters.json``
+    record_file: str
+    record_id_field: str = "id"
+    image_rule: ImageRule | None = None
+    #: 图片枚举起点（``aiprefix``），用来把不同 id 段隔开，如 ``M_1``
+    image_prefix: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class GameSpec:
     """一个灰机游戏 wiki 的数据契约。"""
 
     key: str
     host: str
-    #: 数据表页名：逻辑名 → 页面标题（如 ``characters`` → ``Data:角色列表.tabx``）
-    pages: dict[str, str]
+    #: 逻辑名 → 数据目录；顺序即构建顺序
+    catalogs: dict[str, CatalogSpec]
     #: 解析某张数据表的原文，返回可 JSON 化的记录
     parse_page: Callable[[str, bytes], list[dict[str, Any]]]
-    #: 记录里表示唯一 id 的字段名
-    record_id_field: str
     namespace: int = 3500
-    image_rule: ImageRule | None = None
-    #: 角色详情页模板（如 ``Char/{id}``）；为空表示该游戏没有可额外交付的详情页
+    #: 带「奥义/技能/被动」详情页的 catalog（如角色）；为空表示没有
+    ability_catalog: str | None = None
+    #: 详情页模板（如 ``Char/{id}``）
     ability_page: str | None = None
     #: 解析详情页 HTML，返回 ``{kind: [dict, ...]}`` 结构
     parse_ability_page: Callable[[str], dict[str, list[dict[str, Any]]]] | None = None
-    #: 产物文件名（同一目录下不同游戏的布局相同，靠目录区分左右）
-    record_file: str = "records.json"
     extra: dict[str, Any] = field(default_factory=dict)

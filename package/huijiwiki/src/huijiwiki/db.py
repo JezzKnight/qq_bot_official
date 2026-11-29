@@ -87,6 +87,52 @@ CREATE INDEX IF NOT EXISTS idx_gbf_ability_name_trgm
     ON gbf_ability USING gin ((name_chs || ' ' || name_jp) gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_gbf_ability_desc_trgm
     ON gbf_ability USING gin (description gin_trgm_ops);
+
+CREATE TABLE IF NOT EXISTS gbf_weapon (
+    weapon_id    BIGINT PRIMARY KEY,
+    name         TEXT NOT NULL,
+    name_jp      TEXT NOT NULL DEFAULT '',
+    name_en      TEXT NOT NULL DEFAULT '',
+    series_name  TEXT NOT NULL DEFAULT '',
+    element      TEXT NOT NULL DEFAULT '',
+    kind         TEXT NOT NULL DEFAULT '',
+    rarity       TEXT NOT NULL DEFAULT '',
+    category     TEXT NOT NULL DEFAULT '',
+    max_hp       TEXT NOT NULL DEFAULT '',
+    max_atk      TEXT NOT NULL DEFAULT '',
+    evo4_hp      TEXT NOT NULL DEFAULT '',
+    evo4_atk     TEXT NOT NULL DEFAULT '',
+    evo5_hp      TEXT NOT NULL DEFAULT '',
+    evo5_atk     TEXT NOT NULL DEFAULT '',
+    aliases      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    skill_names  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    search_text  TEXT NOT NULL DEFAULT '',
+    data         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gbf_weapon_search_trgm
+    ON gbf_weapon USING gin (search_text gin_trgm_ops);
+
+CREATE TABLE IF NOT EXISTS gbf_summon (
+    summon_id   BIGINT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    name_jp     TEXT NOT NULL DEFAULT '',
+    name_en     TEXT NOT NULL DEFAULT '',
+    element     TEXT NOT NULL DEFAULT '',
+    rarity      TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT '',
+    cv          TEXT NOT NULL DEFAULT '',
+    max_hp      TEXT NOT NULL DEFAULT '',
+    max_atk     TEXT NOT NULL DEFAULT '',
+    aliases     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    search_text TEXT NOT NULL DEFAULT '',
+    data        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_gbf_summon_search_trgm
+    ON gbf_summon USING gin (search_text gin_trgm_ops);
 """
 
 #: 给每张表、每一列写注释：bot 仓库有「新增表/字段必须写注释」的不变量测试
@@ -137,6 +183,44 @@ COMMENT ON COLUMN gbf_ability.cooldown_levels IS '按等级变化的冷却，[{l
 COMMENT ON COLUMN gbf_ability.description IS '效果描述纯文本（表格已压平）';
 COMMENT ON COLUMN gbf_ability.segments IS '保序片段（正文/换行/状态图标）';
 COMMENT ON COLUMN gbf_ability.statuses IS '描述里引用的状态效果 [{tag, name, icon}]';
+
+COMMENT ON TABLE gbf_weapon IS 'GBF 武器（可查询物化视图，完整字段在 data 列）';
+COMMENT ON COLUMN gbf_weapon.weapon_id IS '灰机 wiki 的武器 id';
+COMMENT ON COLUMN gbf_weapon.name IS '中文名';
+COMMENT ON COLUMN gbf_weapon.name_jp IS '日文名';
+COMMENT ON COLUMN gbf_weapon.name_en IS '英文名';
+COMMENT ON COLUMN gbf_weapon.series_name IS '系列名';
+COMMENT ON COLUMN gbf_weapon.element IS '属性';
+COMMENT ON COLUMN gbf_weapon.kind IS '武器种类编号';
+COMMENT ON COLUMN gbf_weapon.rarity IS '稀有度（SSR/SR/R）';
+COMMENT ON COLUMN gbf_weapon.category IS '分类';
+COMMENT ON COLUMN gbf_weapon.max_hp IS '满破前最大 HP';
+COMMENT ON COLUMN gbf_weapon.max_atk IS '满破前最大攻击力';
+COMMENT ON COLUMN gbf_weapon.evo4_hp IS '四突 HP';
+COMMENT ON COLUMN gbf_weapon.evo4_atk IS '四突攻击力';
+COMMENT ON COLUMN gbf_weapon.evo5_hp IS '五突 HP';
+COMMENT ON COLUMN gbf_weapon.evo5_atk IS '五突攻击力';
+COMMENT ON COLUMN gbf_weapon.aliases IS '玩家常用别名数组';
+COMMENT ON COLUMN gbf_weapon.skill_names IS '技能名数组（对应 sk_name 字段）';
+COMMENT ON COLUMN gbf_weapon.search_text IS '检索文本（中/日/英名+系列名+别名）';
+COMMENT ON COLUMN gbf_weapon.data IS '原始记录 JSON（含技能图标等未单列字段）';
+COMMENT ON COLUMN gbf_weapon.updated_at IS '最后一次灌入该行的时间';
+
+COMMENT ON TABLE gbf_summon IS 'GBF 召唤石（可查询物化视图，完整字段在 data 列）';
+COMMENT ON COLUMN gbf_summon.summon_id IS '灰机 wiki 的召唤石 id';
+COMMENT ON COLUMN gbf_summon.name IS '中文名';
+COMMENT ON COLUMN gbf_summon.name_jp IS '日文名';
+COMMENT ON COLUMN gbf_summon.name_en IS '英文名';
+COMMENT ON COLUMN gbf_summon.element IS '属性';
+COMMENT ON COLUMN gbf_summon.rarity IS '稀有度（SSR/SR/R）';
+COMMENT ON COLUMN gbf_summon.category IS '分类';
+COMMENT ON COLUMN gbf_summon.cv IS '声优';
+COMMENT ON COLUMN gbf_summon.max_hp IS '满破前最大 HP';
+COMMENT ON COLUMN gbf_summon.max_atk IS '满破前最大攻击力';
+COMMENT ON COLUMN gbf_summon.aliases IS '玩家常用别名数组';
+COMMENT ON COLUMN gbf_summon.search_text IS '检索文本（中/日/英名+别名）';
+COMMENT ON COLUMN gbf_summon.data IS '原始记录 JSON（含召唤效果、突破数值等）';
+COMMENT ON COLUMN gbf_summon.updated_at IS '最后一次灌入该行的时间';
 """
 
 #: 灌入时逐字段覆盖的列（``updated_at`` 用 now()，不进列表）
@@ -200,12 +284,15 @@ class LoadStats:
 
     characters: int
     abilities: int
-    deleted: int
-    data_version: str
+    weapons: int = 0
+    summons: int = 0
+    deleted: int = 0
+    data_version: str = ""
 
     def describe(self) -> str:
         return (
             f"角色 {self.characters} 条、能力 {self.abilities} 条、"
+            f"武器 {self.weapons} 条、召唤石 {self.summons} 条、"
             f"清理 {self.deleted} 条、数据版本 {self.data_version}"
         )
 
@@ -281,6 +368,129 @@ def _ability_rows(record: dict[str, Any]) -> list[tuple[Any, ...]]:
     return rows
 
 
+_WEAPON_COLUMNS = (
+    "weapon_id",
+    "name",
+    "name_jp",
+    "name_en",
+    "series_name",
+    "element",
+    "kind",
+    "rarity",
+    "category",
+    "max_hp",
+    "max_atk",
+    "evo4_hp",
+    "evo4_atk",
+    "evo5_hp",
+    "evo5_atk",
+    "aliases",
+    "skill_names",
+    "search_text",
+    "data",
+)
+
+_UPSERT_WEAPON = f"""
+INSERT INTO gbf_weapon ({", ".join(_WEAPON_COLUMNS)})
+VALUES ({", ".join(f"${i}" for i in range(1, len(_WEAPON_COLUMNS) + 1))})
+ON CONFLICT (weapon_id) DO UPDATE SET
+{", ".join(f"{col} = EXCLUDED.{col}" for col in _WEAPON_COLUMNS[1:])},
+    updated_at = now()
+"""
+
+_SUMMON_COLUMNS = (
+    "summon_id",
+    "name",
+    "name_jp",
+    "name_en",
+    "element",
+    "rarity",
+    "category",
+    "cv",
+    "max_hp",
+    "max_atk",
+    "aliases",
+    "search_text",
+    "data",
+)
+
+_UPSERT_SUMMON = f"""
+INSERT INTO gbf_summon ({", ".join(_SUMMON_COLUMNS)})
+VALUES ({", ".join(f"${i}" for i in range(1, len(_SUMMON_COLUMNS) + 1))})
+ON CONFLICT (summon_id) DO UPDATE SET
+{", ".join(f"{col} = EXCLUDED.{col}" for col in _SUMMON_COLUMNS[1:])},
+    updated_at = now()
+"""
+
+
+def _weapon_row(record: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        int(record["id"]),
+        str(record.get("name") or ""),
+        str(record.get("name_jp") or ""),
+        str(record.get("name_en") or ""),
+        str(record.get("series_name") or ""),
+        str(record.get("element") or ""),
+        str(record.get("kind") or ""),
+        str(record.get("rarity") or ""),
+        str(record.get("category") or ""),
+        str(record.get("max_hp") or ""),
+        str(record.get("max_atk") or ""),
+        str(record.get("evo4_hp") or ""),
+        str(record.get("evo4_atk") or ""),
+        str(record.get("evo5_hp") or ""),
+        str(record.get("evo5_atk") or ""),
+        list(record.get("aliases") or []),
+        list(record.get("skill_names") or []),
+        str(record.get("search_text") or ""),
+        record,
+    )
+
+
+def _summon_row(record: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        int(record["id"]),
+        str(record.get("name") or ""),
+        str(record.get("name_jp") or ""),
+        str(record.get("name_en") or ""),
+        str(record.get("element") or ""),
+        str(record.get("rarity") or ""),
+        str(record.get("category") or ""),
+        str(record.get("cv") or ""),
+        str(record.get("max_hp") or ""),
+        str(record.get("max_atk") or ""),
+        list(record.get("aliases") or []),
+        str(record.get("search_text") or ""),
+        record,
+    )
+
+
+async def _load_weapons(conn: asyncpg.Connection, records: list[dict[str, Any]]) -> int:
+    rows = [_weapon_row(record) for record in records if _has_id(record)]
+    if rows:
+        await conn.executemany(_UPSERT_WEAPON, rows)
+        await conn.execute(
+            "DELETE FROM gbf_weapon WHERE NOT (weapon_id = ANY($1::bigint[]))",
+            [row[0] for row in rows],
+        )
+    else:
+        await conn.execute("DELETE FROM gbf_weapon")
+    return len(rows)
+
+
+async def _load_summons(conn: asyncpg.Connection, records: list[dict[str, Any]]) -> int:
+    rows = [_summon_row(record) for record in records if _has_id(record)]
+    if rows:
+        await conn.executemany(_UPSERT_SUMMON, rows)
+        await conn.execute(
+            "DELETE FROM gbf_summon WHERE NOT (summon_id = ANY($1::bigint[]))",
+            [row[0] for row in rows],
+        )
+    else:
+        await conn.execute("DELETE FROM gbf_summon")
+    return len(rows)
+
+
 async def load_catalog(
     pool: asyncpg.Pool,
     records: list[dict[str, Any]],
@@ -333,6 +543,16 @@ async def load_catalog(
     )
 
 
+async def _read_manifest_built_at(directory: Path) -> str | None:
+    manifest = directory / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        return json.loads(manifest.read_text(encoding="utf-8")).get("built_at")
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
 async def load_build(
     pool: asyncpg.Pool, layout: BuildLayout, version: str | None = None
 ) -> LoadStats:
@@ -345,20 +565,29 @@ async def load_build(
         directory = current.resolve()
     else:
         directory = layout.build_dir(version)
-    records_path = directory / "records.json"
-    if not records_path.is_file():
-        msg = f"{records_path} 不存在"
+    characters_path = directory / "characters.json"
+    if not characters_path.is_file():
+        msg = f"{characters_path} 不存在"
         raise FileNotFoundError(msg)
-    records = load_records(records_path)
-    built_at: str | None = None
-    manifest = directory / "manifest.json"
-    if manifest.is_file():
-        try:
-            built_at = json.loads(manifest.read_text(encoding="utf-8")).get("built_at")
-        except (json.JSONDecodeError, OSError):
-            built_at = None
-    return await load_catalog(
-        pool, records, data_version=directory.name, built_at=built_at
+    characters = load_records(characters_path)
+    weapons_path = directory / "weapons.json"
+    summons_path = directory / "summons.json"
+    weapons = load_records(weapons_path) if weapons_path.is_file() else []
+    summons = load_records(summons_path) if summons_path.is_file() else []
+    built_at = await _read_manifest_built_at(directory)
+    stats = await load_catalog(
+        pool, characters, data_version=directory.name, built_at=built_at
+    )
+    async with pool.acquire() as conn, conn.transaction():
+        weapons_loaded = await _load_weapons(conn, weapons)
+        summons_loaded = await _load_summons(conn, summons)
+    return LoadStats(
+        characters=stats.characters,
+        abilities=stats.abilities,
+        weapons=weapons_loaded,
+        summons=summons_loaded,
+        deleted=stats.deleted,
+        data_version=stats.data_version,
     )
 
 

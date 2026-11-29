@@ -1,13 +1,17 @@
-"""命令行：按游戏探测、抓取、校验与切换版本。
+"""命令行：按游戏探测、抓取、校验、上传与切换版本。
 
 用法::
 
     huijiwiki --game gbf check          # 一次请求问有没有变
     huijiwiki --game gbf pull           # 增量抓取并产出新版本
+    huijiwiki --game gbf sync           # 把本地缩略图补齐到对象存储
     huijiwiki --game gbf status         # 看本地游标与版本
     huijiwiki --game gbf verify         # 校验版本完整性与缩略图缺口
     huijiwiki --game gbf promote <版本>
     huijiwiki --game gbf load           # 把 current 产物灌进 PostgreSQL
+
+对象存储走环境变量：``S3_ENDPOINT``/``S3_BUCKET``/``S3_REGION``/``S3_PREFIX``
+（凭据 ``S3_ACCESS_KEY``/``S3_SECRET_KEY``），也可用同名参数覆盖。
 """
 
 from __future__ import annotations
@@ -27,17 +31,20 @@ from huijiwiki.build import (
     latest_version,
     promote,
     pull,
+    sync_images,
     verify,
 )
 from huijiwiki.client import WikiClient
 from huijiwiki.config import BuildLayout
 from huijiwiki.games import GAMES, get_game
 from huijiwiki.state import State
+from huijiwiki.storage import StorageSettings, open_store
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from huijiwiki.adapter import GameSpec
+    from huijiwiki.storage import ObjectStore
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,34 +70,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check", help="只探测有没有新改动（1 次请求）")
 
     pull_parser = sub.add_parser("pull", help="增量拉取数据表与缩略图")
-    pull_parser.add_argument("--force", action="store_true", help="忽略缓存全量重抓")
-    pull_parser.add_argument("--no-images", action="store_true", help="不下载缩略图")
-    pull_parser.add_argument(
-        "--image-limit",
-        type=int,
-        default=200,
-        help="本次最多下载多少张缩略图（默认 200）",
+    _add_pull_flags(pull_parser)
+    _add_storage_flags(pull_parser)
+
+    sync_parser = sub.add_parser("sync", help="把本地缩略图补齐到对象存储")
+    sync_parser.add_argument(
+        "--catalog", default=None, help="只同步某个目录（characters/weapons/summons）"
     )
-    pull_parser.add_argument(
-        "--refresh-images", action="store_true", help="重新扫描全部缩略图"
-    )
-    pull_parser.add_argument(
-        "--with-abilities",
-        action="store_true",
-        help="抓取角色页的奥义 / 技能 / 被动（每个角色 1 次请求）",
-    )
-    pull_parser.add_argument(
-        "--ability-limit",
-        type=int,
-        default=0,
-        help="本次最多抓多少个角色页（0 = 不限；建议先给小值试探）",
-    )
-    pull_parser.add_argument(
-        "--refresh-abilities",
-        action="store_true",
-        help="无视缓存，重抓已抓过的角色页",
-    )
-    pull_parser.add_argument("--dry-run", action="store_true", help="只解析不落盘")
+    sync_parser.add_argument("--dry-run", action="store_true", help="只统计不真正上传")
+    _add_storage_flags(sync_parser)
 
     sub.add_parser("status", help="查看本地游标、版本与缩略图数量")
     verify_parser = sub.add_parser("verify", help="校验版本完整性与缩略图缺口")
@@ -115,25 +103,93 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_pull_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--force", action="store_true", help="忽略缓存全量重抓")
+    parser.add_argument("--no-images", action="store_true", help="不下载缩略图")
+    parser.add_argument(
+        "--image-limit",
+        type=int,
+        default=200,
+        help="本次最多下载多少张缩略图（默认 200，0 = 不限）",
+    )
+    parser.add_argument(
+        "--refresh-images", action="store_true", help="重新扫描全部缩略图"
+    )
+    parser.add_argument(
+        "--with-abilities",
+        action="store_true",
+        help="抓取角色页的奥义 / 技能 / 被动（每个角色 1 次请求）",
+    )
+    parser.add_argument(
+        "--ability-limit",
+        type=int,
+        default=0,
+        help="本次最多抓多少个角色页（0 = 不限；建议先给小值试探）",
+    )
+    parser.add_argument(
+        "--refresh-abilities",
+        action="store_true",
+        help="无视缓存，重抓已抓过的角色页",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="只解析不落盘")
+
+
+def _add_storage_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--storage",
+        choices=("local", "s3"),
+        default=os.getenv("STORAGE_BACKEND", "local"),
+        help="对象存储后端（默认 local：只落本地 thumbs/）",
+    )
+    parser.add_argument("--s3-endpoint", default=os.getenv("S3_ENDPOINT", ""))
+    parser.add_argument("--s3-bucket", default=os.getenv("S3_BUCKET", ""))
+    parser.add_argument("--s3-region", default=os.getenv("S3_REGION", ""))
+    parser.add_argument("--s3-prefix", default=os.getenv("S3_PREFIX", ""))
+
+
 def _layout(args: argparse.Namespace, spec: GameSpec) -> BuildLayout:
     root = args.data_dir or Path("data") / spec.key
     return BuildLayout(root=root, spec=spec)
 
 
+def _storage(args: argparse.Namespace, layout: BuildLayout) -> ObjectStore | None:
+    """按参数/环境变量打开对象存储；local 或配置不全时返回 None。"""
+    settings = StorageSettings(
+        backend=args.storage,
+        endpoint=args.s3_endpoint,
+        bucket=args.s3_bucket,
+        region=args.s3_region,
+        prefix=args.s3_prefix,
+    )
+    if settings.backend == "local":
+        return None
+    if not settings.endpoint or not settings.bucket:
+        print(
+            "s3 后端需要 --s3-endpoint 与 --s3-bucket（或环境变量）",
+            file=sys.stderr,
+        )
+        return None
+    return open_store(settings, local_root=layout.thumbs_dir)
+
+
 def _print_status(layout: BuildLayout, spec: GameSpec) -> None:
     state = State.load(layout.state_file)
-    thumbs = (
-        sum(1 for p in layout.thumbs_dir.iterdir() if p.is_file())
-        if layout.thumbs_dir.is_dir()
-        else 0
-    )
     print(f"游戏：{spec.key}（{spec.host}）")
     print(f"最近检查：{state.checked_at or '从未'}")
     print(f"游标：{state.rc_cursor or '未设置'}")
     for key, page in sorted(state.pages.items()):
         last = page.last_modified or "-"
         print(f"  {key}: Last-Modified={last} sha1={page.sha1[:12]}")
-    print(f"缩略图：{thumbs} 张，枚举完成={state.images_complete}")
+    for key in spec.catalogs:
+        directory = layout.thumbs_dir_for(key)
+        count = (
+            sum(1 for p in directory.iterdir() if p.is_file())
+            if directory.is_dir()
+            else 0
+        )
+        progress = state.images.get(key)
+        done = bool(progress and progress.complete)
+        print(f"缩略图 {key}：{count} 张，枚举完成={done}")
     print(f"版本：{', '.join(state.builds) or '无'}（current={_current(layout)}）")
 
 
@@ -177,11 +233,20 @@ async def _run_load(args: argparse.Namespace, layout: BuildLayout) -> int:
 async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) -> int:
     if args.command == "load":
         return await _run_load(args, layout)
+    if args.command == "sync":
+        store = _storage(args, layout)
+        if store is None:
+            print("sync 需要 s3 后端配置", file=sys.stderr)
+            return 2
+        result = await sync_images(
+            store, layout, spec, catalog=args.catalog, dry_run=args.dry_run
+        )
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     client = WikiClient(spec)
     try:
         if args.command == "check":
-            result = await check(client, layout, spec)
-            print(result.describe())
+            print((await check(client, layout, spec)).describe())
         elif args.command == "pull":
             options = PullOptions(
                 force=args.force,
@@ -192,11 +257,11 @@ async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) ->
                 ability_limit=args.ability_limit,
                 refresh_abilities=args.refresh_abilities,
                 dry_run=args.dry_run,
+                upload=_storage(args, layout),
             )
-            result = await pull(client, layout, spec, options)
-            print(result.describe())
+            print((await pull(client, layout, spec, options)).describe())
         elif args.command == "verify":
-            report = verify(layout, args.version)
+            report = verify(layout, spec, args.version)
             print(json.dumps(report, ensure_ascii=False, indent=1))
         elif args.command == "promote":
             promote(layout, args.version)

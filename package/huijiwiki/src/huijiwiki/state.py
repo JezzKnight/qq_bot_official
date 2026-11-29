@@ -1,4 +1,4 @@
-"""增量状态：最近更改游标、各数据页的 Last-Modified、图片枚举进度。"""
+"""增量状态：最近更改游标、各数据页的 Last-Modified、各目录的图片枚举进度。"""
 
 from __future__ import annotations
 
@@ -23,14 +23,21 @@ class PageState:
 
 
 @dataclass(slots=True)
+class ImageProgress:
+    """某个 catalog 的图片枚举进度（可以中断续跑）。"""
+
+    last: str | None = None
+    complete: bool = False
+
+
+@dataclass(slots=True)
 class State:
     """``<产物目录>/state.json`` 的内容。"""
 
     rc_cursor: str | None = None
     checked_at: str | None = None
     pages: dict[str, PageState] = field(default_factory=dict)
-    images_last: str | None = None
-    images_complete: bool = False
+    images: dict[str, ImageProgress] = field(default_factory=dict)
     #: 角色页（奥义/技能/被动）增量探测游标
     abilities_cursor: str | None = None
     builds: list[str] = field(default_factory=list)
@@ -53,12 +60,26 @@ class State:
             for key, value in (doc.get("pages") or {}).items()
             if isinstance(value, dict)
         }
+        images = {
+            str(key): ImageProgress(
+                last=value.get("last"), complete=bool(value.get("complete", False))
+            )
+            for key, value in (doc.get("images") or {}).items()
+            if isinstance(value, dict)
+        }
+        # 兼容旧版单目录状态：扁平字段归到 characters
+        if "characters" not in images and (
+            doc.get("images_last") is not None or doc.get("images_complete")
+        ):
+            images["characters"] = ImageProgress(
+                last=doc.get("images_last"),
+                complete=bool(doc.get("images_complete", False)),
+            )
         return cls(
             rc_cursor=doc.get("rc_cursor"),
             checked_at=doc.get("checked_at"),
             pages=pages,
-            images_last=doc.get("images_last"),
-            images_complete=bool(doc.get("images_complete", False)),
+            images=images,
             abilities_cursor=doc.get("abilities_cursor"),
             builds=[str(v) for v in doc.get("builds", [])],
         )
@@ -76,8 +97,10 @@ class State:
                 }
                 for key, value in self.pages.items()
             },
-            "images_last": self.images_last,
-            "images_complete": self.images_complete,
+            "images": {
+                key: {"last": value.last, "complete": value.complete}
+                for key, value in self.images.items()
+            },
             "abilities_cursor": self.abilities_cursor,
             "builds": self.builds,
         }

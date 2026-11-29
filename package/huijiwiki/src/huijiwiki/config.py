@@ -45,8 +45,12 @@ class BuildLayout:
 
     @property
     def thumbs_dir(self) -> Path:
-        """缩略图缓存（跨版本共享）。"""
+        """缩略图缓存根目录，下面按 catalog 分子目录。"""
         return self.root / "thumbs"
+
+    def thumbs_dir_for(self, catalog: str) -> Path:
+        """某个 catalog 的缩略图目录。"""
+        return self.thumbs_dir / catalog
 
     def build_dir(self, version: str) -> Path:
         """指定版本的产物目录。"""
