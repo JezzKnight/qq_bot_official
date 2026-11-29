@@ -167,6 +167,8 @@ def format_summon(row: dict[str, Any]) -> str:
         "名字支持中文/日文/英文与常用昵称。\n\n"
         "## 规则\n"
         "- 返回的是 wiki 上的事实数据，回答时以此为准，不要凭模型记忆补充。\n"
+        "- 名字对应多个版本时，工具只回版本清单和几张缩略图，不会展开资料；"
+        "先把清单转述给对方并问是哪个版本，等对方确认再带 element 重新查。\n"
         "- 工具会顺带附一张 280x160 的缩略图，会在你的文字之后自动发出；"
         "正文里不要写「图片已发送」之类的话，也不要描述图片内容。\n"
         "- 查不到就直说没找到，不要编。\n"
@@ -183,59 +185,95 @@ def format_summon(row: dict[str, Any]) -> str:
                 "type": "string",
                 "description": "名字或昵称，例如「莉莉」「禁圣之魔腕」「柔风兔」",
             },
+            "element": {
+                "type": "string",
+                "enum": ["火", "水", "土", "风", "光", "暗"],
+                "description": (
+                    "可选：同名角色有多个属性版本时用来收窄。"
+                    "用户说「风的那只」「水的」时传对应属性，只传中文属性名。"
+                ),
+            },
+            "rarity": {
+                "type": "string",
+                "enum": ["SSR", "SR", "R"],
+                "description": "可选：用户用稀有度区分版本时传（如「水SR」）。",
+            },
         },
         "required": ["kind", "name"],
     },
 )
-async def gbf_lookup(kind: str, name: str) -> str:
+async def gbf_lookup(
+    kind: str,
+    name: str,
+    element: str | None = None,
+    rarity: str | None = None,
+) -> str:
     """查询 GBF 角色 / 武器 / 召唤石，返回文字资料并附带缩略图"""
     repo = await get_memory()
     if repo is None:
         return "GBF 数据库暂时不可用"
     pool = repo.pool
-
     if kind == "character":
-        rows = await find_character(pool, name)
-        if not rows:
-            return f"wiki 数据里没有找到角色「{name}」"
-        item_id = int(rows[0]["character_id"])
-        record = await fetch_character(pool, item_id)
-        text = format_character(record) if record else ""
-        variant = 1
-    elif kind in {"weapon", "summon"}:
-        rows = await find_item(pool, kind, name)
-        if not rows:
-            what = "武器" if kind == "weapon" else "召唤石"
-            return f"wiki 数据里没有找到{what}「{name}」"
-        item_id = int(rows[0]["item_id"])
-        record = await fetch_item(pool, kind, item_id)
-        text = (format_weapon if kind == "weapon" else format_summon)(record or {})
-        variant = None
-    else:
-        return f"不支持的类型：{kind}"
+        return await _lookup_character(pool, name, element, rarity)
+    if kind in {"weapon", "summon"}:
+        return await _lookup_item(pool, kind, name)
+    return f"不支持的类型：{kind}"
 
+
+async def _lookup_character(
+    pool: Any, name: str, element: str | None, rarity: str | None
+) -> str:
+    rows = await find_character(pool, name, element=element, rarity=rarity)
+    if not rows:
+        hint = "".join(filter(None, [element, rarity]))
+        hint = f"（{hint}）" if hint else ""
+        return f"wiki 数据里没有找到角色「{name}」{hint}"
+    if len(rows) > 1:
+        await _queue_character_thumbs(get_gbf_config(), rows, limit=4)
+        return _variant_question(name, rows)
+
+    item_id = int(rows[0]["character_id"])
+    record = await fetch_character(pool, item_id)
+    text = format_character(record) if record else ""
+    image = await fetch_thumb(get_gbf_config(), "character", item_id, 1)
+    if image:
+        queue_image(f"gbf-character-{item_id}.jpg", image)
+    return text or f"没有取到「{name}」的详细资料"
+
+
+async def _lookup_item(pool: Any, kind: str, name: str) -> str:
+    rows = await find_item(pool, kind, name)
+    if not rows:
+        what = "武器" if kind == "weapon" else "召唤石"
+        return f"wiki 数据里没有找到{what}「{name}」"
+    item_id = int(rows[0]["item_id"])
+    record = await fetch_item(pool, kind, item_id)
+    formatter = format_weapon if kind == "weapon" else format_summon
+    text = formatter(record or {})
     if len(rows) > 1:
         others = "、".join(
             f"{row.get('name') or ''}({_label(ELEMENTS, row.get('element'))}"
             f"{_label(RARITIES, row.get('rarity'))})"
             for row in rows[1:4]
         )
-        if kind == "character":
-            text += (
-                f"\n\n（{name}有 {len(rows)} 个版本：{others}；"
-                "这几张图都发出去了，问哪个直接说属性）"
-            )
-        else:
-            text += f"\n\n（还有相近条目：{others}）"
-
-    config = get_gbf_config()
-    if kind == "character":
-        await _queue_character_thumbs(config, rows)
-    else:
-        image = await fetch_thumb(config, kind, item_id, variant)
-        if image:
-            queue_image(f"gbf-{kind}-{item_id}.jpg", image)
+        text += f"\n\n（还有相近条目：{others}）"
+    image = await fetch_thumb(get_gbf_config(), kind, item_id)
+    if image:
+        queue_image(f"gbf-{kind}-{item_id}.jpg", image)
     return text or f"没有取到「{name}」的详细资料"
+
+
+def _variant_question(name: str, rows: list[dict[str, Any]]) -> str:
+    """同名多版本时只给清单，不展开任何一版的资料。"""
+    lines = [f"「{name}」在 wiki 里有 {len(rows)} 个版本："]
+    lines.extend(
+        f"- {_label(ELEMENTS, row.get('element'))}"
+        f"{_label(RARITIES, row.get('rarity'))}"
+        f" {row.get('name') or ''}（{row.get('title_jp') or '无日文头衔'}）"
+        for row in rows
+    )
+    lines.append("你要问哪个版本？")
+    return "\n".join(lines)
 
 
 async def _queue_character_thumbs(
