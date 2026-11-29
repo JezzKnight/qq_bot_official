@@ -40,16 +40,11 @@ async def apply_migrations(pool: asyncpg.Pool) -> int:
     applied = 0
     async with pool.acquire() as conn:
         await conn.execute(_BOOTSTRAP)
-        done = {
-            int(row["version"])
-            for row in await conn.fetch("SELECT version FROM schema_version")
-        }
-        current = max(done, default=0)
+        row = await conn.fetchrow("SELECT max(version) AS v FROM schema_version")
+        current = int(row["v"] or 0)
         applied = current
         for version, path in _migrations():
-            # 按「已应用的版本集合」判断，而不是 max(version)：
-            # 多个分支并行新增迁移时，后合入的更小版本号也能补上。
-            if version in done:
+            if version <= current:
                 continue
             sql = path.read_text(encoding="utf-8")
             async with conn.transaction():
@@ -57,5 +52,5 @@ async def apply_migrations(pool: asyncpg.Pool) -> int:
                 await conn.execute(
                     "INSERT INTO schema_version(version) VALUES($1)", version
                 )
-            applied = max(applied, version)
+            applied = version
     return applied

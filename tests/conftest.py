@@ -47,9 +47,13 @@ async def pg_pool():
     pool = await asyncpg.create_pool(
         _dsn(TEST_DB), min_size=1, max_size=4, init=_init_conn
     )
+    from huijiwiki.db import ensure_schema
+
     from qq_bot.memory.migrate import apply_migrations
 
     await apply_migrations(pool)
+    # GBF 表由 huijiwiki 包负责建（入库也在那边），测试库需要先建好
+    await ensure_schema(pool)
     yield pool
     await pool.close()
 

@@ -1,0 +1,104 @@
+"""GBF 目录数据的只读查询。
+
+入库由 ``huijiwiki`` 包负责（``huijiwiki --game gbf load``），这里只读：
+
+- ``find_character``：名字 / 日文名 / 别名精确命中，否则按 trigram 相似度排序；
+- ``fetch_abilities``：某个角色的奥义 / 技能 / 被动（按 kind、sort 排好）；
+- ``fetch_character``：单条角色 + 技能，给渲染/回答用。
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import asyncpg
+
+
+async def find_character(
+    pool: asyncpg.Pool, query: str, *, limit: int = 5
+) -> list[dict[str, Any]]:
+    """按名字/别名做检索：先精确命中，再按 trigram 相似度排序。"""
+    text = (query or "").strip().lower()
+    if not text:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT character_id, name, name_jp, name_en, title_jp, element, rarity
+            FROM gbf_character
+            WHERE lower(name) = $1
+               OR lower(name_jp) = $1
+               OR EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(aliases) AS alias
+                   WHERE lower(alias) = $1
+               )
+            ORDER BY character_id
+            LIMIT $2
+            """,
+            text,
+            limit,
+        )
+        if rows:
+            return [dict(row) for row in rows]
+        rows = await conn.fetch(
+            """
+            SELECT character_id, name, name_jp, name_en, title_jp, element, rarity,
+                   similarity(search_text, $1) AS score
+            FROM gbf_character
+            WHERE search_text % $1
+            ORDER BY score DESC, character_id
+            LIMIT $2
+            """,
+            text,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
+
+async def fetch_character(
+    pool: asyncpg.Pool, character_id: int
+) -> dict[str, Any] | None:
+    """取单个角色（含奥义/技能/被动），没有则返回 ``None``。"""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT *
+            FROM gbf_character
+            WHERE character_id = $1
+            """,
+            character_id,
+        )
+        if row is None:
+            return None
+        abilities = await conn.fetch(
+            """
+            SELECT kind, sort, variant, name_chs, name_jp, icon_file, icon_url,
+                   cooldown, cooldown_levels, description, segments, statuses
+            FROM gbf_ability
+            WHERE character_id = $1
+            ORDER BY kind, sort
+            """,
+            character_id,
+        )
+    payload = dict(row)
+    payload["abilities"] = [dict(item) for item in abilities]
+    return payload
+
+
+async def fetch_abilities(
+    pool: asyncpg.Pool, character_id: int
+) -> list[dict[str, Any]]:
+    """只取技能列表（回答技能类问题用）。"""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT kind, sort, variant, name_chs, name_jp, icon_file, icon_url,
+                   cooldown, cooldown_levels, description, segments, statuses
+            FROM gbf_ability
+            WHERE character_id = $1
+            ORDER BY kind, sort
+            """,
+            character_id,
+        )
+    return [dict(row) for row in rows]

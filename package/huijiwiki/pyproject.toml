@@ -11,6 +11,9 @@ dependencies = [
     "anyio>=4.0",
 ]
 
+[project.optional-dependencies]
+db = ["asyncpg>=0.29"]
+
 [project.scripts]
 huijiwiki = "huijiwiki.__main__:main"
 
@@ -47,3 +50,6 @@ allowed-confusables = ["，", "。", "“", "”", "：", "；", "？", "！", "
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"

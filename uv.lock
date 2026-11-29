@@ -526,12 +526,19 @@ dependencies = [
     { name = "lxml" },
 ]
 
+[package.optional-dependencies]
+db = [
+    { name = "asyncpg" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.0" },
+    { name = "asyncpg", marker = "extra == 'db'", specifier = ">=0.29" },
     { name = "curl-cffi", specifier = ">=0.16.3" },
     { name = "lxml", specifier = ">=5.0" },
 ]
+provides-extras = ["db"]
 
 [[package]]
 name = "idna"

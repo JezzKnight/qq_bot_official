@@ -21,6 +21,9 @@ uv sync
 
 # 或独立使用
 pip install "package/huijiwiki"
+
+# 需要写入 PostgreSQL 时（可选依赖）
+pip install "package/huijiwiki[db]"
 ```
 
 ## 命令行
@@ -31,7 +34,11 @@ huijiwiki --game gbf --data-dir data/gbf pull     # 抓表 + 补缩略图，产�
 huijiwiki --game gbf --data-dir data/gbf status   # 看游标与最新版本
 huijiwiki --game gbf --data-dir data/gbf verify   # 校验产物完整性
 huijiwiki --game gbf --data-dir data/gbf promote 20260101T000000Z   # 手动回退/切换
+huijiwiki --game gbf --data-dir data/gbf load --ensure-schema        # 灌进 PostgreSQL
 ```
+
+`load` 把 `current` 指向的版本整表替换进数据库（`gbf_character` / `gbf_ability` /
+`gbf_dataset`），建表是幂等的；连接串取 `--database-url` 或 `DATABASE_URL`。
 
 首次全量建议分块跑，避免一次打太多请求：
 

@@ -7,6 +7,7 @@
     huijiwiki --game gbf status         # 看本地游标与版本
     huijiwiki --game gbf verify         # 校验版本完整性与缩略图缺口
     huijiwiki --game gbf promote <版本>
+    huijiwiki --game gbf load           # 把 current 产物灌进 PostgreSQL
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -97,6 +99,19 @@ def build_parser() -> argparse.ArgumentParser:
     promote_parser = sub.add_parser("promote", help="把 current 切到指定版本")
     promote_parser.add_argument("version")
 
+    load_parser = sub.add_parser("load", help="把产物灌进 PostgreSQL（需要 [db] 依赖）")
+    load_parser.add_argument("version", nargs="?", default=None)
+    load_parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串，默认读环境变量 DATABASE_URL",
+    )
+    load_parser.add_argument(
+        "--ensure-schema",
+        action="store_true",
+        help="先幂等建表（表结构变更后首次使用需要）",
+    )
+
     return parser
 
 
@@ -129,7 +144,39 @@ def _current(layout: BuildLayout) -> str:
     return "未切换"
 
 
+async def _run_load(args: argparse.Namespace, layout: BuildLayout) -> int:
+    """把产物灌进 PostgreSQL；asyncpg 缺席时给出可操作的提示。"""
+    import asyncpg
+
+    from huijiwiki.db import ensure_schema, load_build
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL", "")
+    if not dsn:
+        print(
+            "缺少数据库连接串：传 --database-url 或设置 DATABASE_URL",
+            file=sys.stderr,
+        )
+        return 2
+
+    async def init(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4, init=init)
+    try:
+        if args.ensure_schema:
+            await ensure_schema(pool)
+        stats = await load_build(pool, layout, args.version)
+    finally:
+        await pool.close()
+    print(stats.describe())
+    return 0
+
+
 async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) -> int:
+    if args.command == "load":
+        return await _run_load(args, layout)
     client = WikiClient(spec)
     try:
         if args.command == "check":
