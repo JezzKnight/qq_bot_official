@@ -53,6 +53,7 @@ from qq_bot.tools import (
     TOOLS,
     SearchTracker,
     current_images,
+    current_pending_image,
     current_pending_sticker,
     current_scope,
     current_search_tracker,
@@ -105,6 +106,16 @@ def _strip_echoed_notes(text: str) -> str:
         idx = cleaned.find("\n\n")
         cleaned = "" if idx < 0 else cleaned[idx + 2 :].lstrip()
     return cleaned
+
+
+async def _send_pending_image(reply: Any, pending: tuple[str, bytes] | None) -> None:
+    if pending is None:
+        return
+    name, data = pending
+    try:
+        await reply.image(data, name)
+    except Exception:
+        logger.exception("图片发送失败 name=%s", name)
 
 
 async def _send_pending_sticker(reply: Any, pending: tuple[str, bytes] | None) -> None:
@@ -190,6 +201,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     current_scope.set(scope)
     current_sender_name.set(sender_name)
     current_pending_sticker.set(None)
+    current_pending_image.set(None)
     current_videos.set([])
     usage_context.reset()
 
@@ -355,6 +367,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         "recall_memory",
         "query_chat_history",
         "set_my_name",
+        "gbf_lookup",
     ]
     if video_refs:
         tool_names.append("watch_video")
@@ -556,6 +569,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
 
     pending_sticker = current_pending_sticker.get()
     current_pending_sticker.set(None)
+    pending_image = current_pending_image.get()
+    current_pending_image.set(None)
     video_note = "\n\n".join(video_notes)
     if video_note:
         logger.info("TURN video note chars=%d", len(video_note))
@@ -581,6 +596,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     max_parts = max(1, incoming.reply.max_parts - reply_parts_used)
     if pending_sticker is not None and max_parts > 1:
         # 给表情包留一次发送额度
+        max_parts -= 1
+    if pending_image is not None and max_parts > 1:
+        # 查询结果图也要占一次发送额度
         max_parts -= 1
 
     if quote_mid is not None:
@@ -632,6 +650,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                 mention_user_key=incoming.user_key if is_group else None,
                 simulate_typing=getattr(config, "reply_typing_delay", True),
             )
+    await _send_pending_image(incoming.reply, pending_image)
     await _send_pending_sticker(incoming.reply, pending_sticker)
     await incoming.reply.finish()
     return assistant_text

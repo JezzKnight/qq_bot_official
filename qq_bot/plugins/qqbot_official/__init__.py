@@ -37,6 +37,7 @@ from qq_bot.platform.qqbot.incoming import (
 )
 from qq_bot.platform.qqbot.reply import QQReply
 from qq_bot.services.config import AiChatConfig
+from qq_bot.services.gbf_refresh import start_gbf_refresh, stop_gbf_refresh
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
 from qq_bot.services.session_store import set_session_model
@@ -86,6 +87,23 @@ driver = get_driver()
 
 
 @driver.on_startup
+async def _check_video_dependencies() -> None:
+    """启动时自检视频依赖：服务器忘装 ffmpeg 时，直到有人发视频才报错太晚了。"""
+    from qq_bot.video.config import get_video_config, missing_binaries
+
+    config = get_video_config()
+    if not config.enabled:
+        return
+    missing = missing_binaries(config)
+    if missing:
+        logger.warning(
+            "视频理解缺少依赖：%s。视频会下载成功但抽帧失败，"
+            "安装：sudo apt install -y ffmpeg（yt-dlp 由 uv 安装）",
+            "、".join(missing),
+        )
+
+
+@driver.on_startup
 async def _sync_stickers_on_startup() -> None:
     """QQ 模式不加载 ai_chat 插件，启动时手动同步表情库，保证 send_sticker 可用。"""
     try:
@@ -97,6 +115,15 @@ async def _sync_stickers_on_startup() -> None:
         )
     except Exception:
         logger.exception("QQ 模式表情包同步失败")
+
+    # GBF 数据定时刷新：启动后先跑一轮探测，之后每 N 小时一次（.env 可配）
+    start_gbf_refresh()
+
+
+@driver.on_shutdown
+async def _stop_gbf_refresh_on_shutdown() -> None:
+    """停机时取消 GBF 刷新后台任务，避免残留协程。"""
+    stop_gbf_refresh()
 
 
 _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {

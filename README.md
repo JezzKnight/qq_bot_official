@@ -50,6 +50,7 @@ config/video.yaml         # 视频上限/抽帧/超时/模型（Cookie 仍在 .e
 config/model.yaml         # 模型端点、展示名、采样参数
 config/memory.yaml        # 记忆窗口、压缩、保留策略
 config/stickers.yaml      # 表情包清单与使用时机
+config/gbf.yaml           # GBF 数据自动刷新（开关/间隔/数据目录）
 qq_bot/
 ├── platform/           # 端口（Incoming/ReplyTarget）与 QQ 适配器
 ├── chat/               # 一轮对话核心、提示词、落库、用量
