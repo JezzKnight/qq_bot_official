@@ -19,6 +19,7 @@ from huijiwiki.adapter import GameSpec, ImageItem, ImageRule
 from huijiwiki.build import (
     BuildError,
     CheckResult,
+    PullOptions,
     PullResult,
     check,
     latest_version,
@@ -46,6 +47,7 @@ __all__ = [
     "ImageItem",
     "ImageRule",
     "PageState",
+    "PullOptions",
     "PullResult",
     "State",
     "TableError",

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import random
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import anyio
 
-from huijiwiki.build import check, pull
+from huijiwiki.build import PullOptions, check, pull
 
 if TYPE_CHECKING:
     from huijiwiki.adapter import GameSpec
@@ -19,17 +20,22 @@ logger = logging.getLogger(__name__)
 
 
 async def refresh_once(
-    client: WikiClient, layout: BuildLayout, spec: GameSpec
+    client: WikiClient,
+    layout: BuildLayout,
+    spec: GameSpec,
+    options: PullOptions | None = None,
 ) -> str | None:
     """探测并（在需要时）重建；返回新版本号，无事可做返回 None。
 
     探测本身只花一次请求；只有已接入的数据表真的变了才动数据。
+    ``options`` 用于指定重建时的抓取开关（如是否带角色页技能）。
     """
     result = await check(client, layout, spec)
     if not result.stale_pages:
         logger.info("无需更新：%s", result.describe())
         return None
-    pull_result = await pull(client, layout, spec, force=True)
+    opts = replace(options or PullOptions(), force=True)
+    pull_result = await pull(client, layout, spec, opts)
     logger.info("已重建 %s：%s", spec.key, pull_result.describe())
     return pull_result.version
 

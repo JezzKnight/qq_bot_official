@@ -37,6 +37,7 @@ from qq_bot.platform.qqbot.incoming import (
 )
 from qq_bot.platform.qqbot.reply import QQReply
 from qq_bot.services.config import AiChatConfig
+from qq_bot.services.gbf_refresh import start_gbf_refresh, stop_gbf_refresh
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
 from qq_bot.services.session_store import set_session_model
@@ -97,6 +98,15 @@ async def _sync_stickers_on_startup() -> None:
         )
     except Exception:
         logger.exception("QQ 模式表情包同步失败")
+
+    # GBF 数据定时刷新：启动后先跑一轮探测，之后每 N 小时一次（.env 可配）
+    start_gbf_refresh()
+
+
+@driver.on_shutdown
+async def _stop_gbf_refresh_on_shutdown() -> None:
+    """停机时取消 GBF 刷新后台任务，避免残留协程。"""
+    stop_gbf_refresh()
 
 
 _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {
