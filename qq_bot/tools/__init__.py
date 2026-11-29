@@ -3,12 +3,14 @@
 from .context import (
     SearchTracker,
     current_images,
+    current_pending_image,
     current_pending_sticker,
     current_scope,
     current_search_tracker,
     current_sender_name,
     current_videos,
 )
+from .gbf_tool import gbf_lookup
 from .query_chat_history import query_chat_history
 from .recall_memory import recall_memory
 from .registry import TOOLS, get_tools_schema, register_tool
@@ -23,11 +25,13 @@ __all__ = [
     "TOOLS",
     "SearchTracker",
     "current_images",
+    "current_pending_image",
     "current_pending_sticker",
     "current_scope",
     "current_search_tracker",
     "current_sender_name",
     "current_videos",
+    "gbf_lookup",
     "get_tools_schema",
     "query_chat_history",
     "recall_memory",

@@ -34,3 +34,7 @@ current_videos: contextvars.ContextVar[list[MediaRef] | None] = contextvars.Cont
 current_pending_sticker: contextvars.ContextVar[tuple[str, bytes] | None] = (
     contextvars.ContextVar("current_pending_sticker", default=None)
 )
+# 本轮待发送的图片 (文件名, bytes)：GBF 查询工具用，同样在文字之后发出
+current_pending_image: contextvars.ContextVar[tuple[str, bytes] | None] = (
+    contextvars.ContextVar("current_pending_image", default=None)
+)

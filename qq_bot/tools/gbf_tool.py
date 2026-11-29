@@ -1,0 +1,217 @@
+# ruff: noqa: E501   # 工具描述与字段说明含中文长句，行宽超过 88 属有意为之
+"""GBF 数据查询工具：按名字查角色/武器/召唤石，取说明文字 + 缩略图。
+
+数据来自 PostgreSQL 的 ``gbf_character`` / ``gbf_weapon`` / ``gbf_summon``
+（由 ``huijiwiki --game gbf load`` 灌入），图片本地或 Silo 取。工具只入队图片，
+handler 在文字回复之后发出，保证"先说结论，再附图"。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from qq_bot.gbf.images import fetch_thumb
+from qq_bot.gbf.query import (
+    fetch_character,
+    fetch_item,
+    find_character,
+    find_item,
+)
+from qq_bot.services.gbf_config import get_gbf_config
+from qq_bot.services.memory_writing import get_memory
+
+from .context import current_pending_image
+from .registry import register_tool
+
+ELEMENTS = {"1": "火", "2": "水", "3": "土", "4": "风", "5": "光", "6": "暗"}
+RARITIES = {"1": "N", "2": "R", "3": "SR", "4": "SSR"}
+WEAPON_KINDS = {
+    "1": "剑",
+    "2": "短剑",
+    "3": "枪",
+    "4": "斧",
+    "5": "杖",
+    "6": "弓",
+    "7": "铳",
+    "8": "拳",
+    "9": "刀",
+    "10": "乐器",
+}
+_DESC_LIMIT = 120
+
+
+def _num(value: Any) -> bool:
+    """数值字段是否有效（wiki 里空值/0 都表示没有，不展示）。"""
+    try:
+        return float(str(value).replace(",", "")) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _label(mapping: dict[str, str], value: Any) -> str:
+    text = str(value or "").strip()
+    return mapping.get(text, text)
+
+
+def _clip(text: Any, limit: int = _DESC_LIMIT) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def format_character(row: dict[str, Any]) -> str:
+    """角色：基本信息 + 奥义/技能/被动（各截断）。"""
+    title = row.get("title_jp") or ""
+    head = f"## {row.get('name') or ''}"
+    if title:
+        head += f"（{title}）"
+    lines = [
+        head,
+        f"- 属性/稀有度：{_label(ELEMENTS, row.get('element'))} / {_label(RARITIES, row.get('rarity'))}",
+    ]
+    if row.get("cv"):
+        lines.append(f"- 声优：{row['cv']}")
+    stats = []
+    if _num(row.get("max_hp")):
+        stats.append(f"HP {row['max_hp']}")
+    if _num(row.get("max_atk")):
+        stats.append(f"攻击 {row['max_atk']}")
+    if _num(row.get("flb_hp")) or _num(row.get("flb_atk")):
+        stats.append(f"满破 {row.get('flb_hp') or '-'}/{row.get('flb_atk') or '-'}")
+    if stats:
+        lines.append("- " + "，".join(stats))
+
+    abilities = row.get("abilities") or []
+    for kind, label in (("ougi", "奥义"), ("skill", "技能"), ("passive", "被动")):
+        items = [item for item in abilities if item.get("kind") == kind]
+        if not items:
+            continue
+        lines.append(f"### {label}")
+        for item in items:
+            name = item.get("name_chs") or item.get("name_jp") or "（未命名）"
+            cd = f"（CD {item['cooldown']}）" if item.get("cooldown") else ""
+            desc = _clip(item.get("description"))
+            lines.append(f"- {name}{cd}：{desc}" if desc else f"- {name}{cd}")
+    return "\n".join(lines)
+
+
+def format_weapon(row: dict[str, Any]) -> str:
+    """武器：属性/种类 + 满破数值 + 技能名列表。"""
+    head = f"## {row.get('name') or ''}"
+    if row.get("series_name"):
+        head += f"（{row['series_name']} 系列）"
+    lines = [
+        head,
+        f"- 属性/种类/稀有度：{_label(ELEMENTS, row.get('element'))} / {_label(WEAPON_KINDS, row.get('kind'))} / {_label(RARITIES, row.get('rarity'))}",
+    ]
+    stats = []
+    if _num(row.get("max_hp")) or _num(row.get("max_atk")):
+        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+    if _num(row.get("evo4_hp")) or _num(row.get("evo4_atk")):
+        stats.append(f"4★ HP {row.get('evo4_hp') or '-'} / 攻 {row.get('evo4_atk') or '-'}")
+    if _num(row.get("evo5_hp")) or _num(row.get("evo5_atk")):
+        stats.append(f"5★ HP {row.get('evo5_hp') or '-'} / 攻 {row.get('evo5_atk') or '-'}")
+    if stats:
+        lines.append("- " + "；".join(stats))
+    skills = row.get("skill_names") or []
+    if skills:
+        lines.append("### 武器技能")
+        lines.extend(f"- {name}" for name in skills)
+    return "\n".join(lines)
+
+
+def format_summon(row: dict[str, Any]) -> str:
+    """召唤石：属性/稀有度 + 满破数值 + 召唤效果。"""
+    head = f"## {row.get('name') or ''}"
+    lines = [
+        head,
+        f"- 属性/稀有度/类别：{_label(ELEMENTS, row.get('element'))} / {_label(RARITIES, row.get('rarity'))} / {row.get('category') or '-'}",
+    ]
+    if row.get("cv"):
+        lines.append(f"- 声优：{row['cv']}")
+    stats = []
+    if _num(row.get("max_hp")) or _num(row.get("max_atk")):
+        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+    data = row.get("data") or {}
+    evo4_hp, evo4_atk = data.get("evo4_hp"), data.get("evo4_atk")
+    if _num(evo4_hp) or _num(evo4_atk):
+        stats.append(f"4★ HP {evo4_hp or '-'} / 攻 {evo4_atk or '-'}")
+    tr_hp, tr_atk = data.get("transcendence_hp"), data.get("transcendence_atk")
+    if _num(tr_hp) or _num(tr_atk):
+        stats.append(f"终突 HP {tr_hp or '-'} / 攻 {tr_atk or '-'}")
+    if stats:
+        lines.append("- " + "；".join(stats))
+    effect = data.get("skill_name_cn") or data.get("skill_name_jp") or ""
+    if effect:
+        lines.append(f"- 召唤效果：{_clip(effect, 200)}")
+    return "\n".join(lines)
+
+
+@register_tool(
+    name="gbf_lookup",
+    description=(
+        "查询《碧蓝幻想》(GBF) 的角色、武器、召唤石资料，数据来自中文 wiki 的结构化表。\n\n"
+        "## 何时调用\n"
+        "用户问某个 GBF 角色/武器/召唤石的名字、属性、技能、奥义、满破数值、声优时调用。"
+        "名字支持中文/日文/英文与常用昵称。\n\n"
+        "## 规则\n"
+        "- 返回的是 wiki 上的事实数据，回答时以此为准，不要凭模型记忆补充。\n"
+        "- 工具会顺带附一张 280x160 的缩略图，会在你的文字之后自动发出；"
+        "正文里不要写「图片已发送」之类的话，也不要描述图片内容。\n"
+        "- 查不到就直说没找到，不要编。\n"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["character", "weapon", "summon"],
+                "description": "查询对象：character=角色，weapon=武器，summon=召唤石",
+            },
+            "name": {
+                "type": "string",
+                "description": "名字或昵称，例如「莉莉」「禁圣之魔腕」「柔风兔」",
+            },
+        },
+        "required": ["kind", "name"],
+    },
+)
+async def gbf_lookup(kind: str, name: str) -> str:
+    """查询 GBF 角色 / 武器 / 召唤石，返回文字资料并附带缩略图"""
+    repo = await get_memory()
+    if repo is None:
+        return "GBF 数据库暂时不可用"
+    pool = repo.pool
+
+    if kind == "character":
+        rows = await find_character(pool, name)
+        if not rows:
+            return f"wiki 数据里没有找到角色「{name}」"
+        item_id = int(rows[0]["character_id"])
+        record = await fetch_character(pool, item_id)
+        text = format_character(record) if record else ""
+        variant = 1
+    elif kind in {"weapon", "summon"}:
+        rows = await find_item(pool, kind, name)
+        if not rows:
+            what = "武器" if kind == "weapon" else "召唤石"
+            return f"wiki 数据里没有找到{what}「{name}」"
+        item_id = int(rows[0]["item_id"])
+        record = await fetch_item(pool, kind, item_id)
+        text = (format_weapon if kind == "weapon" else format_summon)(record or {})
+        variant = None
+    else:
+        return f"不支持的类型：{kind}"
+
+    if len(rows) > 1:
+        others = "、".join(
+            f"{row.get('name') or ''}({_label(ELEMENTS, row.get('element'))}"
+            f"{_label(RARITIES, row.get('rarity'))})"
+            for row in rows[1:4]
+        )
+        text += f"\n\n（还有相近条目：{others}）"
+
+    config = get_gbf_config()
+    image = await fetch_thumb(config, kind, item_id, variant)
+    if image:
+        current_pending_image.set((f"gbf-{kind}-{item_id}.jpg", image))
+    return text or f"没有取到「{name}」的详细资料"

@@ -33,7 +33,9 @@ async def find_character(
                    SELECT 1 FROM jsonb_array_elements_text(aliases) AS alias
                    WHERE lower(alias) = $1
                )
-            ORDER BY character_id
+            ORDER BY CASE rarity
+                         WHEN 'SSR' THEN 4 WHEN 'SR' THEN 3 WHEN 'R' THEN 2 ELSE 1
+                     END DESC, character_id
             LIMIT $2
             """,
             text,
@@ -102,3 +104,66 @@ async def fetch_abilities(
             character_id,
         )
     return [dict(row) for row in rows]
+
+
+#: 武器/召唤石各自的表名与主键列
+ITEM_TABLES: dict[str, tuple[str, str]] = {
+    "weapon": ("gbf_weapon", "weapon_id"),
+    "summon": ("gbf_summon", "summon_id"),
+}
+
+
+async def find_item(
+    pool: asyncpg.Pool, kind: str, query: str, *, limit: int = 5
+) -> list[dict[str, Any]]:
+    """按名字/别名检索武器或召唤石，先精确命中再按相似度排序。"""
+    table, id_column = ITEM_TABLES[kind]
+    text = (query or "").strip().lower()
+    if not text:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            f"""
+            SELECT {id_column} AS item_id, name, name_jp, name_en, element,
+                   rarity, aliases
+            FROM {table}
+            WHERE lower(name) = $1
+               OR lower(name_jp) = $1
+               OR EXISTS (
+                   SELECT 1 FROM jsonb_array_elements_text(aliases) AS alias
+                   WHERE lower(alias) = $1
+               )
+            ORDER BY NULLIF(rarity, '')::int DESC NULLS LAST, {id_column}
+            LIMIT $2
+            """,
+            text,
+            limit,
+        )
+        if rows:
+            return [dict(row) for row in rows]
+        rows = await conn.fetch(
+            f"""
+            SELECT {id_column} AS item_id, name, name_jp, name_en, element,
+                   rarity, aliases, similarity(search_text, $1) AS score
+            FROM {table}
+            WHERE search_text % $1
+            ORDER BY score DESC, {id_column}
+            LIMIT $2
+            """,
+            text,
+            limit,
+        )
+        return [dict(row) for row in rows]
+
+
+async def fetch_item(
+    pool: asyncpg.Pool, kind: str, item_id: int
+) -> dict[str, Any] | None:
+    """取单把武器/单只召唤石（含原始字段 data）。"""
+    table, id_column = ITEM_TABLES[kind]
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT * FROM {table} WHERE {id_column} = $1",
+            item_id,
+        )
+    return dict(row) if row is not None else None

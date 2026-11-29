@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 import asyncpg
 import dotenv
 
-from qq_bot.gbf.query import find_character
+from qq_bot.gbf.query import find_character, find_item
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -42,7 +42,10 @@ async def _open_pool() -> asyncpg.Pool:
 async def _run_find(args: Namespace) -> int:
     pool = await _open_pool()
     try:
-        rows = await find_character(pool, args.query, limit=args.limit)
+        if args.kind == "character":
+            rows = await find_character(pool, args.query, limit=args.limit)
+        else:
+            rows = await find_item(pool, args.kind, args.query, limit=args.limit)
     finally:
         await pool.close()
     if not rows:
@@ -50,8 +53,8 @@ async def _run_find(args: Namespace) -> int:
         return 0
     for row in rows:
         extra = f"（{row['name_jp']}）" if row.get("name_jp") else ""
-        rarity = row["rarity"]
-        line = f"{row['character_id']} {row['name']}{extra} {row['element']} {rarity}"
+        item_id = row.get("character_id") or row.get("item_id")
+        line = f"{item_id} {row['name']}{extra} {row['element']} {row['rarity']}"
         print(line)  # noqa: T201 - CLI 输出
     return 0
 
@@ -62,6 +65,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     find_parser = sub.add_parser("find", help="按名字/别名检索")
     find_parser.add_argument("query")
+    find_parser.add_argument(
+        "--kind", choices=["character", "weapon", "summon"], default="character"
+    )
     find_parser.add_argument("--limit", type=int, default=5)
     find_parser.set_defaults(func=_run_find)
     return parser
