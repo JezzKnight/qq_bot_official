@@ -134,12 +134,19 @@ class S3ObjectStore:
             except ImportError as exc:  # pragma: no cover - 未装可选依赖
                 msg = "S3 后端需要 boto3：uv add boto3"
                 raise StorageError(msg) from exc
+            from botocore.config import Config
+
             self._client = boto3.client(
                 "s3",
                 endpoint_url=self.endpoint,
                 aws_access_key_id=self._access_key,
                 aws_secret_access_key=self._secret_key,
                 region_name=self._region or None,
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=20,
+                    retries={"max_attempts": 3, "mode": "standard"},
+                ),
             )
         return self._client
 

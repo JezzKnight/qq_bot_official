@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from huijiwiki.adapter import CatalogSpec, GameSpec, ImageItem, ImageRule
-from huijiwiki.client import HTTP_NOT_MODIFIED
+from huijiwiki.client import HTTP_NOT_MODIFIED, WikiError
 from huijiwiki.config import KEEP_BUILDS, BuildLayout
 from huijiwiki.state import ImageProgress, PageState, State
 from huijiwiki.storage import ObjectStore, StorageError, content_type_for
@@ -451,7 +451,12 @@ async def _download_new(  # noqa: C901, PLR0913 - 分步函数，参数顺序固
             planned = _plan_image(item, rule, known_ids)
             if planned is None:
                 continue
-            data = await _download_one(client, target_dir, planned)
+            try:
+                data = await _download_one(client, target_dir, planned)
+            except WikiError as exc:
+                # 单张图抓失败（网络抖动/代理断流）不该毁掉整轮构建，留给下次续跑
+                logger.warning("缩略图下载失败，跳过：%s（%s）", planned.name, exc)
+                continue
             if data is None:
                 continue
             saved += 1
@@ -461,9 +466,17 @@ async def _download_new(  # noqa: C901, PLR0913 - 分步函数，参数顺序固
                         _upload_one(upload, upload_prefix, planned.local_name, data)
                     )
                 )
+                finished = [task for task in pending if task.done()]
+                if finished:
+                    sent += sum(task.result() for task in finished)
+                    pending = [task for task in pending if not task.done()]
                 if len(pending) >= _UPLOAD_BATCH:
-                    sent += sum(await asyncio.gather(*pending))
-                    pending.clear()
+                    # 只等「最先完成的那批」，避免个别慢上传把整条流水线卡住
+                    done, _ = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    sent += sum(task.result() for task in done)
+                    pending = [task for task in pending if not task.done()]
             if saved >= limit:
                 break
         if cursor is None:
