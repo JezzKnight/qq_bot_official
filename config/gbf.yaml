@@ -12,3 +12,13 @@ refresh:
   interval_hours: 6
   # 数据目录（相对项目根，或写绝对路径）；需先用 huijiwiki CLI 初始化过
   data_dir: data/gbf
+
+# 图片等二进制资产放哪：把缩略图/卡片传到对象存储，Bot 用时再取。
+# 所有游戏共用 bucket=game，各游戏一个前缀，避免互相踩。
+storage:
+  backend: s3
+  s3:
+    endpoint: http://106.13.196.168:9000
+    bucket: game
+    region: us-east-1
+    prefix: gbf
