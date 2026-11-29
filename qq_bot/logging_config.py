@@ -140,7 +140,6 @@ def init_logging() -> None:
         root.mkdir(parents=True, exist_ok=True)
 
         # 标准 logging → loguru 桥接：项目里 logging.getLogger() 的日志统一进文件
-        logging.basicConfig(level=logging.INFO)
         root_logger = logging.getLogger()
         if not any(isinstance(h, LoguruHandler) for h in root_logger.handlers):
             root_logger.addHandler(LoguruHandler())
