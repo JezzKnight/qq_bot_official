@@ -79,6 +79,15 @@ records = json.loads((layout.current_link / spec.record_file).read_text("utf-8")
 - 产物：每个版本一个目录 + `manifest.json`，`current` 软链接原子切换，保留最近 4 版。
 - 定时：`start_refresh_task` 每 6 小时探测一次（±10% 抖动），无变化只花 1 个请求。
 
+## 迁移
+
+表结构由包自己管：`src/huijiwiki/schema/*.sql` 按文件名顺序执行，已应用版本记在
+`huijiwiki_schema_version`（与主库 `qq_bot` 的 `schema_version` 互不影响）。
+
+- `huijiwiki --game gbf load --ensure-schema` 会先做迁移再灌数据
+- 已有旧表、没有版本表的库会自动把 `001_init` 标记为已应用（不会重复执行）
+- 加列/改列：新增 `00X_xxx.sql`，不要改历史脚本
+
 ## 对象存储
 
 ```bash
