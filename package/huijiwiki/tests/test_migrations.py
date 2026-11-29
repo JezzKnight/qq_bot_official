@@ -48,7 +48,9 @@ async def make_pool(admin):
     async def factory(database: str):
         await _recreate(admin, database)
         created.append(database)
-        return await asyncpg.create_pool(_database_url(database), min_size=1, max_size=2)
+        return await asyncpg.create_pool(
+            _database_url(database), min_size=1, max_size=2
+        )
 
     yield factory
     for database in created:
@@ -66,7 +68,7 @@ async def test_fresh_database_applies_all(make_pool) -> None:
     try:
         applied = await migrate(pool)
         assert applied == [version for version, _ in load_schema_files()]
-        versions = await pool.fetch(f"SELECT version FROM {VERSION_TABLE}")  # noqa: S608
+        versions = await pool.fetch(f"SELECT version FROM {VERSION_TABLE}")
         assert {row["version"] for row in versions} == set(applied)
         assert await pool.fetchval("SELECT to_regclass('gbf_character') IS NOT NULL")
         # 再跑一次不应重复应用
@@ -83,7 +85,8 @@ async def test_legacy_database_is_adopted(make_pool) -> None:
             await pool.execute(sql)
         applied = await migrate(pool)
         assert applied == []  # 历史版本被认定为已应用
-        assert await pool.fetchval(f"SELECT count(*) FROM {VERSION_TABLE}") == 1  # noqa: S608
+        count = await pool.fetchval(f"SELECT count(*) FROM {VERSION_TABLE}")
+        assert count == 1
     finally:
         await pool.close()
 

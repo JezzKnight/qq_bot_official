@@ -36,6 +36,7 @@ from huijiwiki.build import (
 )
 from huijiwiki.client import WikiClient
 from huijiwiki.config import BuildLayout
+from huijiwiki.env import load_env_file
 from huijiwiki.games import GAMES, get_game
 from huijiwiki.state import State
 from huijiwiki.storage import StorageSettings, open_store
@@ -282,6 +283,8 @@ async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) ->
 
 def main(argv: Sequence[str] | None = None) -> int:
     """命令行入口。"""
+    # bot.py 之外没有 dotenv 加载，这里补一次，让 .env 里的 DATABASE_URL / S3_* 生效
+    load_env_file()
     args = build_parser().parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
