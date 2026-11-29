@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from qq_bot.gbf.images import CATALOGS, thumb_name
+from typing import TYPE_CHECKING
+
+from qq_bot.gbf.images import CATALOGS, s3_key, thumb_name
+from qq_bot.services.gbf_config import GbfConfig
 from qq_bot.tools.gbf_tool import format_character, format_summon, format_weapon
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_format_character_groups_abilities() -> None:
@@ -78,3 +84,21 @@ def test_thumb_name_per_kind() -> None:
     assert thumb_name("weapon", 1040622500) == "1040622500.jpg"
     assert thumb_name("summon", 2010001000) == "2010001000.jpg"
     assert set(CATALOGS) == {"character", "weapon", "summon"}
+
+
+def test_s3_key_keeps_wiki_prefix(tmp_path: Path) -> None:
+    """上传用的是 ``M_`` 开头的 wiki 文件名，读取必须一致。"""
+    config = GbfConfig(
+        enabled=True,
+        interval_hours=6.0,
+        data_dir=tmp_path,
+        storage_backend="s3",
+        s3_endpoint="http://example.invalid:9000",
+        s3_bucket="game",
+        s3_region="us-east-1",
+        s3_prefix="gbf",
+    )
+    character = s3_key(config, "character", 3040147000, 1)
+    assert character == "gbf/characters/M_3040147000_01.jpg"
+    assert s3_key(config, "weapon", 1040622500) == "gbf/weapons/M_1040622500.jpg"
+    assert s3_key(config, "summon", 2010001000) == "gbf/summons/M_2010001000.jpg"
