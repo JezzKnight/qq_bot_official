@@ -53,7 +53,7 @@ from qq_bot.tools import (
     TOOLS,
     SearchTracker,
     current_images,
-    current_pending_image,
+    current_pending_images,
     current_pending_sticker,
     current_scope,
     current_search_tracker,
@@ -108,14 +108,17 @@ def _strip_echoed_notes(text: str) -> str:
     return cleaned
 
 
-async def _send_pending_image(reply: Any, pending: tuple[str, bytes] | None) -> None:
-    if pending is None:
-        return
-    name, data = pending
+async def _send_one_image(reply: Any, name: str, data: bytes) -> None:
     try:
         await reply.image(data, name)
     except Exception:
         logger.exception("图片发送失败 name=%s", name)
+
+
+async def _send_pending_images(reply: Any, images: list[tuple[str, bytes]]) -> None:
+    """按入队顺序发图；一张失败不影响后面的。"""
+    for name, data in images:
+        await _send_one_image(reply, name, data)
 
 
 async def _send_pending_sticker(reply: Any, pending: tuple[str, bytes] | None) -> None:
@@ -138,7 +141,6 @@ async def _reply_video_ack(reply: Any) -> None:
             await reply.text(VIDEO_ACK)
         except Exception:
             logger.exception("视频处理提示发送失败，后台任务继续")
-
 
 
 def _annotate_history(
@@ -201,7 +203,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     current_scope.set(scope)
     current_sender_name.set(sender_name)
     current_pending_sticker.set(None)
-    current_pending_image.set(None)
+    current_pending_images.set([])
     current_videos.set([])
     usage_context.reset()
 
@@ -264,9 +266,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             mode=mode_part,
             sticker=sticker_catalog,
             summary=(
-                f"## 群聊摘要（更早的对话）\n{parts.summary}"
-                if parts.summary
-                else ""
+                f"## 群聊摘要（更早的对话）\n{parts.summary}" if parts.summary else ""
             ),
             speaker=(
                 f'当前发言人: uid="{uid}", name="{sender_name}"'
@@ -569,8 +569,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
 
     pending_sticker = current_pending_sticker.get()
     current_pending_sticker.set(None)
-    pending_image = current_pending_image.get()
-    current_pending_image.set(None)
+    pending_images = list(current_pending_images.get() or [])
+    current_pending_images.set([])
     video_note = "\n\n".join(video_notes)
     if video_note:
         logger.info("TURN video note chars=%d", len(video_note))
@@ -597,9 +597,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     if pending_sticker is not None and max_parts > 1:
         # 给表情包留一次发送额度
         max_parts -= 1
-    if pending_image is not None and max_parts > 1:
-        # 查询结果图也要占一次发送额度
-        max_parts -= 1
+    if pending_images and max_parts > len(pending_images):
+        # 查询结果图各占一次发送额度（避免图片挤掉正文）
+        max_parts -= len(pending_images)
 
     if quote_mid is not None:
         quote_sender = getattr(incoming.reply, "quote", None)
@@ -650,7 +650,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                 mention_user_key=incoming.user_key if is_group else None,
                 simulate_typing=getattr(config, "reply_typing_delay", True),
             )
-    await _send_pending_image(incoming.reply, pending_image)
+    await _send_pending_images(incoming.reply, pending_images)
     await _send_pending_sticker(incoming.reply, pending_sticker)
     await incoming.reply.finish()
     return assistant_text

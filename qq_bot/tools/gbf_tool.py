@@ -8,7 +8,8 @@ handler 在文字回复之后发出，保证"先说结论，再附图"。
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import TYPE_CHECKING, Any
 
 from qq_bot.gbf.images import fetch_thumb
 from qq_bot.gbf.query import (
@@ -20,8 +21,11 @@ from qq_bot.gbf.query import (
 from qq_bot.services.gbf_config import get_gbf_config
 from qq_bot.services.memory_writing import get_memory
 
-from .context import current_pending_image
+from .context import queue_image
 from .registry import register_tool
+
+if TYPE_CHECKING:
+    from huijiwiki.services.gbf_config import GbfConfig
 
 ELEMENTS = {"1": "火", "2": "水", "3": "土", "4": "风", "5": "光", "6": "暗"}
 RARITIES = {"1": "N", "2": "R", "3": "SR", "4": "SSR"}
@@ -105,11 +109,17 @@ def format_weapon(row: dict[str, Any]) -> str:
     ]
     stats = []
     if _num(row.get("max_hp")) or _num(row.get("max_atk")):
-        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+        stats.append(
+            f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}"
+        )
     if _num(row.get("evo4_hp")) or _num(row.get("evo4_atk")):
-        stats.append(f"4★ HP {row.get('evo4_hp') or '-'} / 攻 {row.get('evo4_atk') or '-'}")
+        stats.append(
+            f"4★ HP {row.get('evo4_hp') or '-'} / 攻 {row.get('evo4_atk') or '-'}"
+        )
     if _num(row.get("evo5_hp")) or _num(row.get("evo5_atk")):
-        stats.append(f"5★ HP {row.get('evo5_hp') or '-'} / 攻 {row.get('evo5_atk') or '-'}")
+        stats.append(
+            f"5★ HP {row.get('evo5_hp') or '-'} / 攻 {row.get('evo5_atk') or '-'}"
+        )
     if stats:
         lines.append("- " + "；".join(stats))
     skills = row.get("skill_names") or []
@@ -130,7 +140,9 @@ def format_summon(row: dict[str, Any]) -> str:
         lines.append(f"- 声优：{row['cv']}")
     stats = []
     if _num(row.get("max_hp")) or _num(row.get("max_atk")):
-        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+        stats.append(
+            f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}"
+        )
     data = row.get("data") or {}
     evo4_hp, evo4_atk = data.get("evo4_hp"), data.get("evo4_atk")
     if _num(evo4_hp) or _num(evo4_atk):
@@ -208,10 +220,35 @@ async def gbf_lookup(kind: str, name: str) -> str:
             f"{_label(RARITIES, row.get('rarity'))})"
             for row in rows[1:4]
         )
-        text += f"\n\n（还有相近条目：{others}）"
+        if kind == "character":
+            text += (
+                f"\n\n（{name}有 {len(rows)} 个版本：{others}；"
+                "这几张图都发出去了，问哪个直接说属性）"
+            )
+        else:
+            text += f"\n\n（还有相近条目：{others}）"
 
     config = get_gbf_config()
-    image = await fetch_thumb(config, kind, item_id, variant)
-    if image:
-        current_pending_image.set((f"gbf-{kind}-{item_id}.jpg", image))
+    if kind == "character":
+        await _queue_character_thumbs(config, rows)
+    else:
+        image = await fetch_thumb(config, kind, item_id, variant)
+        if image:
+            queue_image(f"gbf-{kind}-{item_id}.jpg", image)
     return text or f"没有取到「{name}」的详细资料"
+
+
+async def _queue_character_thumbs(
+    config: GbfConfig, rows: list[dict[str, Any]], limit: int = 3
+) -> None:
+    """命中多个版本时每个版本各发一张缩略图，让用户自己认。"""
+    picked = rows[:limit]
+    images = await asyncio.gather(
+        *(
+            fetch_thumb(config, "character", int(row["character_id"]), 1)
+            for row in picked
+        )
+    )
+    for row, image in zip(picked, images, strict=True):
+        if image:
+            queue_image(f"gbf-character-{int(row['character_id'])}.jpg", image)
