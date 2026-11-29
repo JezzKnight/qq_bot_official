@@ -73,24 +73,44 @@ records = json.loads((layout.current_link / spec.record_file).read_text("utf-8")
 
 - 探测：`recentchanges` 按命名空间过滤，一次请求；游标存在 `state.json`。
 - 抓取：对变动的数据页发 `If-Modified-Since`，没变返回 304（0 字节）。
-- 图片：`allimages&aiprefix=` 按文件名枚举，只下本地没有的，游标可中断续跑。
+- 图片：`allimages&aiprefix=` 按文件名枚举，只下本地没有的，游标可中断续跑；
+  每张图按目录（characters / weapons / summons）落到 `thumbs/<目录>/`，配了对象存储就
+  「抓到一张传一张」，失败只告警、由 `huijiwiki sync` 补传。
 - 产物：每个版本一个目录 + `manifest.json`，`current` 软链接原子切换，保留最近 4 版。
 - 定时：`start_refresh_task` 每 6 小时探测一次（±10% 抖动），无变化只花 1 个请求。
 
+## 对象存储
+
+```bash
+export S3_ACCESS_KEY=... S3_SECRET_KEY=...
+huijiwiki --game gbf pull --storage s3 \
+  --s3-endpoint http://127.0.0.1:9000 --s3-bucket game --s3-prefix gbf
+huijiwiki --game gbf sync --storage s3 ...   # 把本地已有的图补齐到远端
+```
+
+对象键按分类分目录：`gbf/characters/M_<id>_<nn>.jpg`、`gbf/weapons/M_<id>.jpg`、
+`gbf/summons/M_<id>.jpg`。S3 后端需要 `huijiwiki[s3]`（boto3）；单机只想落盘就用默认的 local。
+
 ## 新增游戏
 
-1. 在 `src/huijiwiki/games/` 下写模块，构造 `GameSpec`：
+1. 在 `src/huijiwiki/games/` 下写模块，构造 `GameSpec`（一个游戏可以有多张表 / 多个目录）：
 
 ```python
 MY = GameSpec(
     key="mygame",
     host="https://mygame.huijiwiki.com",
-    pages={"characters": "Data:角色列表.tabx"},
+    catalogs={
+        "characters": CatalogSpec(
+            key="characters",
+            table_page="Data:角色列表.tabx",
+            record_file="characters.json",
+            image_rule=ImageRule(
+                prefix="M_", pattern=..., id_from_match=..., name_from_match=...
+            ),
+            image_prefix="M_",
+        ),
+    },
     parse_page=lambda key, payload: [...],  # 返回 list[dict]
-    record_id_field="id",
-    image_rule=ImageRule(
-        prefix="M_", pattern=..., id_from_match=..., name_from_match=...
-    ),
 )
 ```
 
