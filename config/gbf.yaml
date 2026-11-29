@@ -1,0 +1,14 @@
+# GBF 数据自动刷新配置（改完重启进程生效；运行中每轮也会重新读取）。
+#
+# 环境变量可覆盖这里的值：
+#   GBF_REFRESH_ENABLED        覆盖 refresh.enabled
+#   GBF_REFRESH_INTERVAL_HOURS 覆盖 refresh.interval_hours
+#   GBF_DATA_DIR               覆盖 refresh.data_dir
+
+refresh:
+  # true=bot 启动后定时探测 wiki 变更、重建快照并灌进 PostgreSQL
+  enabled: true
+  # 刷新间隔（小时，支持小数，例如 0.5 = 半小时）
+  interval_hours: 6
+  # 数据目录（相对项目根，或写绝对路径）；需先用 huijiwiki CLI 初始化过
+  data_dir: data/gbf

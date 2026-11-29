@@ -3,10 +3,10 @@
 接入方式：``bot.py`` 初始化后由插件在 ``on_startup`` 调 ``start_gbf_refresh()``，
 ``on_shutdown`` 调 ``stop_gbf_refresh()``。
 
-环境变量：
-- ``GBF_REFRESH_ENABLED``        是否启用，默认 ``true``
-- ``GBF_REFRESH_INTERVAL_HOURS`` 刷新间隔小时数，默认 ``6``
-- ``GBF_DATA_DIR``               数据目录，默认 ``<项目根>/data/gbf``
+配置来源：``config/gbf.yaml``（``refresh.enabled`` / ``refresh.interval_hours`` /
+``refresh.data_dir``），环境变量 ``GBF_REFRESH_ENABLED``、
+``GBF_REFRESH_INTERVAL_HOURS``、``GBF_DATA_DIR`` 可覆盖；每轮刷新前重新读取
+yaml，改完不必重启。
 
 刷新逻辑是「便宜的重建」：每轮先花一次请求问 Data 命名空间有没有变，
 变了才重跑 pull（增量，角色页技能按 recentchanges 补抓），再整表灌库。
@@ -17,20 +17,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from huijiwiki import BuildLayout, PullOptions, WikiClient, get_game, refresh_once
 from huijiwiki.db import ensure_schema, load_build
 
+from qq_bot.services.gbf_config import reload_gbf_config
 from qq_bot.services.memory_writing import get_memory
 
-logger = logging.getLogger(__name__)
+if TYPE_CHECKING:
+    from pathlib import Path
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-_DEFAULT_INTERVAL_HOURS = 6.0
+logger = logging.getLogger(__name__)
 
 
 class _State:
@@ -42,28 +41,24 @@ class _State:
 _state = _State()
 
 
+def _config():
+    """读最新配置（yaml + 环境变量），供启动与每轮循环使用。"""
+    return reload_gbf_config()
+
+
 def refresh_enabled() -> bool:
-    """``GBF_REFRESH_ENABLED``，默认开启。"""
-    raw = os.getenv("GBF_REFRESH_ENABLED", "true").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    """是否启用自动刷新（config/gbf.yaml 的 refresh.enabled）。"""
+    return _config().enabled
 
 
 def refresh_interval_hours() -> float:
-    """``GBF_REFRESH_INTERVAL_HOURS``，非法值退回默认 6 小时。"""
-    raw = os.getenv("GBF_REFRESH_INTERVAL_HOURS", "").strip()
-    if not raw:
-        return _DEFAULT_INTERVAL_HOURS
-    try:
-        hours = float(raw)
-    except ValueError:
-        return _DEFAULT_INTERVAL_HOURS
-    return hours if hours > 0 else _DEFAULT_INTERVAL_HOURS
+    """刷新间隔小时数（config/gbf.yaml 的 refresh.interval_hours）。"""
+    return _config().interval_hours
 
 
 def gbf_data_dir() -> Path:
-    """``GBF_DATA_DIR`` 优先，默认项目根下的 ``data/gbf``。"""
-    configured = os.getenv("GBF_DATA_DIR", "").strip()
-    return Path(configured).expanduser() if configured else _PROJECT_ROOT / "data/gbf"
+    """数据目录（config/gbf.yaml 的 refresh.data_dir）。"""
+    return _config().data_dir
 
 
 async def refresh_and_load() -> dict[str, Any] | None:
@@ -113,8 +108,10 @@ async def refresh_and_load() -> dict[str, Any] | None:
 
 
 async def _refresh_loop() -> None:
-    """常驻循环：每轮刷新一次，然后按间隔（±10% 抖动）休眠。"""
-    interval = refresh_interval_hours() * 3600
+    """常驻循环：每轮刷新一次，然后按间隔（±10% 抖动）休眠。
+
+    间隔每轮重新读取配置，改 ``config/gbf.yaml`` 后下一轮即生效。
+    """
     while True:
         try:
             await refresh_and_load()
@@ -122,7 +119,7 @@ async def _refresh_loop() -> None:
             raise
         except Exception:
             logger.exception("GBF 数据刷新失败，将在下个周期重试")
-        await asyncio.sleep(interval * random.uniform(0.9, 1.1))
+        await asyncio.sleep(refresh_interval_hours() * 3600 * random.uniform(0.9, 1.1))
 
 
 def start_gbf_refresh() -> None:
@@ -133,7 +130,12 @@ def start_gbf_refresh() -> None:
     if _state.task is not None and not _state.task.done():
         return
     _state.task = asyncio.create_task(_refresh_loop(), name="gbf-refresh")
-    logger.info("GBF 自动刷新已启动：每 %.1f 小时检查一次", refresh_interval_hours())
+    config = _config()
+    logger.info(
+        "GBF 自动刷新已启动：每 %.1f 小时检查一次（数据目录 %s）",
+        config.interval_hours,
+        config.data_dir,
+    )
 
 
 def stop_gbf_refresh() -> None:
