@@ -222,7 +222,9 @@ async def _run_load(args: argparse.Namespace, layout: BuildLayout) -> int:
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4, init=init)
     try:
         if args.ensure_schema:
-            await ensure_schema(pool)
+            applied = await ensure_schema(pool)
+            if applied:
+                print(f"已应用迁移：{', '.join(applied)}")
         stats = await load_build(pool, layout, args.version)
     finally:
         await pool.close()
