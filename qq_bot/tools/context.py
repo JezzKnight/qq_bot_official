@@ -48,5 +48,5 @@ def queue_image(name: str, data: bytes) -> None:
     if pending is None:
         pending = []
         current_pending_images.set(pending)
-    if len(pending) < _MAX_PENDING_IMAGES:
+    if len(pending) < _MAX_PENDING_IMAGES and all(n != name for n, _ in pending):
         pending.append((name, data))

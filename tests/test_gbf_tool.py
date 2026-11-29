@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from qq_bot.gbf.images import CATALOGS, s3_key, thumb_name
 from qq_bot.services.gbf_config import GbfConfig
+from qq_bot.tools.context import current_pending_images, queue_image
 from qq_bot.tools.gbf_tool import format_character, format_summon, format_weapon
 
 if TYPE_CHECKING:
@@ -102,3 +103,15 @@ def test_s3_key_keeps_wiki_prefix(tmp_path: Path) -> None:
     assert character == "gbf/characters/M_3040147000_01.jpg"
     assert s3_key(config, "weapon", 1040622500) == "gbf/weapons/M_1040622500.jpg"
     assert s3_key(config, "summon", 2010001000) == "gbf/summons/M_2010001000.jpg"
+
+
+def test_queue_image_dedupes_and_caps() -> None:
+    """同一轮同一张图只入队一次，超过上限丢弃。"""
+    current_pending_images.set([])
+    queue_image("a.jpg", b"1")
+    queue_image("a.jpg", b"1")
+    for i in range(10):
+        queue_image(f"{i}.jpg", b"x")
+    pending = current_pending_images.get() or []
+    assert [name for name, _ in pending].count("a.jpg") == 1
+    assert len(pending) == 6

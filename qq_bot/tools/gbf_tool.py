@@ -169,8 +169,10 @@ def format_summon(row: dict[str, Any]) -> str:
         "- 返回的是 wiki 上的事实数据，回答时以此为准，不要凭模型记忆补充。\n"
         "- 名字对应多个版本时，工具只回版本清单和几张缩略图，不会展开资料；"
         "先把清单转述给对方并问是哪个版本，等对方确认再带 element 重新查。\n"
-        "- 工具会顺带附一张 280x160 的缩略图，会在你的文字之后自动发出；"
-        "正文里不要写「图片已发送」之类的话，也不要描述图片内容。\n"
+        "- 只有对方问「是谁 / 长什么样 / 要图」时才附带缩略图；已在聊技能、配队、"
+        "强度这类细节时传 with_image=false，别重复发同一张头像。\n"
+        "- 图会跟在这条文字后面自动发出；正文里不要写「图片已发送」之类的话，"
+        "也不要描述图片内容。\n"
         "- 查不到就直说没找到，不要编。\n"
     ),
     parameters={
@@ -198,6 +200,13 @@ def format_summon(row: dict[str, Any]) -> str:
                 "enum": ["SSR", "SR", "R"],
                 "description": "可选：用户用稀有度区分版本时传（如「水SR」）。",
             },
+            "with_image": {
+                "type": "boolean",
+                "description": (
+                    "是否附带缩略图，默认 true。只在对方问「是谁 / 长什么样 / 看看」时用 true；"
+                    "只是追问技能、配队、强度这类细节时传 false，避免重复发图。"
+                ),
+            },
         },
         "required": ["kind", "name"],
     },
@@ -207,6 +216,8 @@ async def gbf_lookup(
     name: str,
     element: str | None = None,
     rarity: str | None = None,
+    *,
+    with_image: bool = True,
 ) -> str:
     """查询 GBF 角色 / 武器 / 召唤石，返回文字资料并附带缩略图"""
     repo = await get_memory()
@@ -214,14 +225,21 @@ async def gbf_lookup(
         return "GBF 数据库暂时不可用"
     pool = repo.pool
     if kind == "character":
-        return await _lookup_character(pool, name, element, rarity)
+        return await _lookup_character(
+            pool, name, element, rarity, with_image=with_image
+        )
     if kind in {"weapon", "summon"}:
-        return await _lookup_item(pool, kind, name)
+        return await _lookup_item(pool, kind, name, with_image=with_image)
     return f"不支持的类型：{kind}"
 
 
 async def _lookup_character(
-    pool: Any, name: str, element: str | None, rarity: str | None
+    pool: Any,
+    name: str,
+    element: str | None,
+    rarity: str | None,
+    *,
+    with_image: bool,
 ) -> str:
     rows = await find_character(pool, name, element=element, rarity=rarity)
     if not rows:
@@ -229,19 +247,24 @@ async def _lookup_character(
         hint = f"（{hint}）" if hint else ""
         return f"wiki 数据里没有找到角色「{name}」{hint}"
     if len(rows) > 1:
-        await _queue_character_thumbs(get_gbf_config(), rows, limit=4)
+        if with_image:
+            await _queue_character_thumbs(get_gbf_config(), rows, limit=4)
         return _variant_question(name, rows)
 
     item_id = int(rows[0]["character_id"])
     record = await fetch_character(pool, item_id)
     text = format_character(record) if record else ""
-    image = await fetch_thumb(get_gbf_config(), "character", item_id, 1)
+    image = (
+        await fetch_thumb(get_gbf_config(), "character", item_id, 1)
+        if with_image
+        else None
+    )
     if image:
         queue_image(f"gbf-character-{item_id}.jpg", image)
     return text or f"没有取到「{name}」的详细资料"
 
 
-async def _lookup_item(pool: Any, kind: str, name: str) -> str:
+async def _lookup_item(pool: Any, kind: str, name: str, *, with_image: bool) -> str:
     rows = await find_item(pool, kind, name)
     if not rows:
         what = "武器" if kind == "weapon" else "召唤石"
@@ -257,7 +280,7 @@ async def _lookup_item(pool: Any, kind: str, name: str) -> str:
             for row in rows[1:4]
         )
         text += f"\n\n（还有相近条目：{others}）"
-    image = await fetch_thumb(get_gbf_config(), kind, item_id)
+    image = await fetch_thumb(get_gbf_config(), kind, item_id) if with_image else None
     if image:
         queue_image(f"gbf-{kind}-{item_id}.jpg", image)
     return text or f"没有取到「{name}」的详细资料"
