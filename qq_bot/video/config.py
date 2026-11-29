@@ -202,6 +202,19 @@ class _State:
 _state = _State()
 
 
+def missing_binaries(config: VideoConfig) -> list[str]:
+    """返回 PATH 里找不到的二进制（ffmpeg/ffprobe/yt-dlp），供启动自检告警。"""
+    missing: list[str] = []
+    for name, configured in (
+        ("ffmpeg", config.ffmpeg),
+        ("ffprobe", config.ffprobe),
+        ("yt-dlp", config.ytdlp),
+    ):
+        if shutil.which(configured) is None and not Path(configured).is_file():
+            missing.append(name)
+    return missing
+
+
 def get_video_config() -> VideoConfig:
     if _state.config is None:
         try:

@@ -87,6 +87,23 @@ driver = get_driver()
 
 
 @driver.on_startup
+async def _check_video_dependencies() -> None:
+    """启动时自检视频依赖：服务器忘装 ffmpeg 时，直到有人发视频才报错太晚了。"""
+    from qq_bot.video.config import get_video_config, missing_binaries
+
+    config = get_video_config()
+    if not config.enabled:
+        return
+    missing = missing_binaries(config)
+    if missing:
+        logger.warning(
+            "视频理解缺少依赖：%s。视频会下载成功但抽帧失败，"
+            "安装：sudo apt install -y ffmpeg（yt-dlp 由 uv 安装）",
+            "、".join(missing),
+        )
+
+
+@driver.on_startup
 async def _sync_stickers_on_startup() -> None:
     """QQ 模式不加载 ai_chat 插件，启动时手动同步表情库，保证 send_sticker 可用。"""
     try:
