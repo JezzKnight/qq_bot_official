@@ -12,6 +12,14 @@ import asyncio
 from typing import TYPE_CHECKING, Any
 
 from qq_bot.gbf.images import fetch_thumb
+from qq_bot.gbf.labels import ELEMENTS, RARITIES, WEAPON_KINDS
+from qq_bot.gbf.news import (
+    describe,
+    get_news,
+    latest_date,
+    normalize_date,
+    thumb_targets,
+)
 from qq_bot.gbf.query import (
     fetch_character,
     fetch_item,
@@ -27,20 +35,6 @@ from .registry import register_tool
 if TYPE_CHECKING:
     from huijiwiki.services.gbf_config import GbfConfig
 
-ELEMENTS = {"1": "火", "2": "水", "3": "土", "4": "风", "5": "光", "6": "暗"}
-RARITIES = {"1": "N", "2": "R", "3": "SR", "4": "SSR"}
-WEAPON_KINDS = {
-    "1": "剑",
-    "2": "短剑",
-    "3": "枪",
-    "4": "斧",
-    "5": "杖",
-    "6": "弓",
-    "7": "铳",
-    "8": "拳",
-    "9": "刀",
-    "10": "乐器",
-}
 _DESC_LIMIT = 120
 
 
@@ -313,3 +307,50 @@ async def _queue_character_thumbs(
     for row, image in zip(picked, images, strict=True):
         if image:
             queue_image(f"gbf-character-{int(row['character_id'])}.jpg", image)
+
+
+@register_tool(
+    name="gbf_news",
+    description=(
+        "查询《碧蓝幻想》(GBF) 某一天更新了哪些角色、武器、召唤石。\n\n"
+        "## 何时调用\n"
+        "用户问「X月X日更新了什么」「那天出了什么新角色/新武器」「最近更新了什么」时调用。"
+        "日期支持 2026-11-28、2026年11月28日、11/28 等写法；问「最近」时留空。\n\n"
+        "## 规则\n"
+        "- 工具只给事实清单（名字、属性、稀有度、武器类别），用你自己的话概括这一天"
+        "更新了什么，比如几件、什么类型、是不是活动武器或泳装系列；不要逐条照念字段。\n"
+        "- 图会跟在文字后面自动发；正文里不要写「图片已发送」，也不要描述图片内容。\n"
+        "- wiki 没有那天的记录就直说没有，不要编。\n"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "date": {
+                "type": "string",
+                "description": "日期，例如 2026-11-28；留空表示最近一次更新。",
+            }
+        },
+        "required": [],
+    },
+)
+async def gbf_news(date: str = "") -> str:
+    """查询某一天的更新记录，返回事实清单并附带缩略图"""
+    repo = await get_memory()
+    if repo is None:
+        return "GBF 数据库暂时不可用"
+    pool = repo.pool
+    day = normalize_date(date) if date.strip() else await latest_date(pool)
+    if day is None:
+        return "日期看不懂，请给出完整日期，例如 2026-11-28。"
+    record, live = await get_news(pool, day)
+    if record is None:
+        return f"wiki 里没有 {day} 的更新记录（更新记录从 2019 年开始）。"
+    text = describe(record)
+    if live:
+        text += "\n（这条是刚刚从 wiki 实时抓取的）"
+    config = get_gbf_config()
+    for kind, item_id in thumb_targets(record):
+        image = await fetch_thumb(config, kind, item_id)
+        if image:
+            queue_image(f"gbf-{kind}-{item_id}.jpg", image)
+    return text

@@ -40,6 +40,10 @@ class GbfConfig:
     enabled: bool = True
     interval_hours: float = _DEFAULT_INTERVAL_HOURS
     data_dir: Path = Path(_DEFAULT_DATA_DIR)
+    #: 更新记录（新闻）轮询：开关、间隔（分钟）、每次看最近几天
+    news_enabled: bool = True
+    news_interval_minutes: float = 10.0
+    news_lookback: int = 2
     #: 图片资产放哪：local=只在本地 thumbs/，s3=同时传到对象存储
     storage_backend: str = "local"
     s3_endpoint: str = ""
@@ -150,16 +154,68 @@ def load_gbf_config(path: str | Path | None = None) -> GbfConfig:
     data_dir = _resolve_dir(env_dir or data_dir_raw)
 
     storage = _parse_storage(data)
+    news = _parse_news(data)
     return GbfConfig(
         enabled=enabled,
         interval_hours=interval,
         data_dir=data_dir,
+        news_enabled=news.enabled,
+        news_interval_minutes=news.interval_minutes,
+        news_lookback=news.lookback,
         storage_backend=storage.backend,
         s3_endpoint=storage.endpoint,
         s3_bucket=storage.bucket,
         s3_region=storage.region,
         s3_prefix=storage.prefix,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _News:
+    enabled: bool = True
+    interval_minutes: float = 10.0
+    lookback: int = 2
+
+
+def _parse_news(data: dict[str, Any]) -> _News:
+    """解析 news 段。
+
+    环境变量 ``GBF_NEWS_ENABLED`` / ``GBF_NEWS_INTERVAL_MINUTES`` 可覆盖这里。
+    """
+    default = _News()
+    section = data.get("news") or {}
+    if not isinstance(section, dict):
+        msg = "config/gbf.yaml 的 news 必须是映射（mapping）"
+        raise GbfConfigError(msg)
+    enabled = _as_bool(section.get("enabled"), "news.enabled", default=default.enabled)
+    raw_env = os.getenv("GBF_NEWS_ENABLED", "").strip().lower()
+    if raw_env in {"1", "true", "yes", "on"}:
+        enabled = True
+    elif raw_env in {"0", "false", "no", "off"}:
+        enabled = False
+    raw_interval = section.get("interval_minutes", default.interval_minutes)
+    try:
+        interval = float(raw_interval)
+    except (TypeError, ValueError) as exc:
+        msg = f"config/gbf.yaml 的 news.interval_minutes 必须是数字: {raw_interval!r}"
+        raise GbfConfigError(msg) from exc
+    if interval <= 0:
+        msg = f"config/gbf.yaml 的 news.interval_minutes 必须大于 0: {raw_interval!r}"
+        raise GbfConfigError(msg)
+    env_interval = os.getenv("GBF_NEWS_INTERVAL_MINUTES", "").strip()
+    if env_interval:
+        try:
+            interval = float(env_interval)
+        except ValueError as exc:
+            msg = f"GBF_NEWS_INTERVAL_MINUTES 必须是数字: {env_interval!r}"
+            raise GbfConfigError(msg) from exc
+    lookback = section.get("lookback", default.lookback)
+    try:
+        lookback = int(lookback)
+    except (TypeError, ValueError) as exc:
+        msg = f"config/gbf.yaml 的 news.lookback 必须是整数: {lookback!r}"
+        raise GbfConfigError(msg) from exc
+    return _News(enabled=enabled, interval_minutes=interval, lookback=lookback)
 
 
 @dataclass(frozen=True, slots=True)

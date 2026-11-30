@@ -37,6 +37,7 @@ from qq_bot.platform.qqbot.incoming import (
 )
 from qq_bot.platform.qqbot.reply import QQReply
 from qq_bot.services.config import AiChatConfig
+from qq_bot.services.gbf_news import start_gbf_news, stop_gbf_news
 from qq_bot.services.gbf_refresh import start_gbf_refresh, stop_gbf_refresh
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
@@ -118,12 +119,15 @@ async def _sync_stickers_on_startup() -> None:
 
     # GBF 数据定时刷新：启动后先跑一轮探测，之后每 N 小时一次（.env 可配）
     start_gbf_refresh()
+    # GBF 更新记录轮询：每 N 分钟问一次有没有新的「某天更新了什么」
+    start_gbf_news()
 
 
 @driver.on_shutdown
 async def _stop_gbf_refresh_on_shutdown() -> None:
-    """停机时取消 GBF 刷新后台任务，避免残留协程。"""
+    """停机时取消 GBF 后台任务，避免残留协程。"""
     stop_gbf_refresh()
+    stop_gbf_news()
 
 
 _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {

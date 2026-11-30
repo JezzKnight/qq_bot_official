@@ -81,6 +81,18 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument("--dry-run", action="store_true", help="只统计不真正上传")
     _add_storage_flags(sync_parser)
 
+    news_parser = sub.add_parser("news", help="抓取更新记录（最近几天或指定日期）")
+    news_parser.add_argument("--date", default=None, help="只抓某一天，格式 YYYY-MM-DD")
+    news_parser.add_argument(
+        "--days", type=int, default=3, help="抓最近几天（默认 3）"
+    )
+    news_parser.add_argument("--force", action="store_true", help="已入库的日期也重抓")
+    news_parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串，默认读环境变量 DATABASE_URL",
+    )
+
     sub.add_parser("status", help="查看本地游标、版本与缩略图数量")
     verify_parser = sub.add_parser("verify", help="校验版本完整性与缩略图缺口")
     verify_parser.add_argument("version", nargs="?", default=None)
@@ -233,19 +245,68 @@ async def _run_load(args: argparse.Namespace, layout: BuildLayout) -> int:
     return 0
 
 
-async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) -> int:
+async def _run_news(args: argparse.Namespace, spec: GameSpec) -> int:
+    """抓更新记录并入库。"""
+    import asyncpg
+
+    from huijiwiki.db import ensure_schema, has_news_day, save_news_day
+    from huijiwiki.feeds.news import fetch_news_day, latest_news_dates
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL", "")
+    if not dsn:
+        print(
+            "缺少数据库连接串：传 --database-url 或设置 DATABASE_URL",
+            file=sys.stderr,
+        )
+        return 2
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
+    client = WikiClient(spec)
+    try:
+        await ensure_schema(pool)
+        dates = (
+            [args.date]
+            if args.date
+            else await latest_news_dates(client, limit=args.days)
+        )
+        for date in dates:
+            if not args.force and await has_news_day(pool, date):
+                print(f"{date} 已入库，跳过")
+                continue
+            day, page = await fetch_news_day(client, date)
+            count = await save_news_day(pool, day)
+            summary = "、".join(f"{s.title} {len(s.items)}" for s in day.sections)
+            print(f"{date}（{page}）：{count} 条 — {summary}")
+    finally:
+        await client.aclose()
+        await pool.close()
+    return 0
+
+
+async def _dispatch_offline(
+    args: argparse.Namespace, spec: GameSpec, layout: BuildLayout
+) -> int | None:
+    """不需要访问 wiki 的命令（load/sync/news）先在这里处理。"""
     if args.command == "load":
         return await _run_load(args, layout)
-    if args.command == "sync":
-        store = _storage(args, layout)
-        if store is None:
-            print("sync 需要 s3 后端配置", file=sys.stderr)
-            return 2
-        result = await sync_images(
-            store, layout, spec, catalog=args.catalog, dry_run=args.dry_run
-        )
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
+    if args.command == "news":
+        return await _run_news(args, spec)
+    if args.command != "sync":
+        return None
+    store = _storage(args, layout)
+    if store is None:
+        print("sync 需要 s3 后端配置", file=sys.stderr)
+        return 2
+    result = await sync_images(
+        store, layout, spec, catalog=args.catalog, dry_run=args.dry_run
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) -> int:
+    early = await _dispatch_offline(args, spec, layout)
+    if early is not None:
+        return early
     client = WikiClient(spec)
     try:
         if args.command == "check":

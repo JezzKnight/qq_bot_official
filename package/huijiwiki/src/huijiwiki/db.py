@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import date as _date
 from typing import TYPE_CHECKING, Any
 
+from huijiwiki.feeds.news import NewsDay, page_of
 from huijiwiki.migrations import migrate
 
 if TYPE_CHECKING:
@@ -402,3 +404,96 @@ def _has_id(record: dict[str, Any]) -> bool:
     except (KeyError, TypeError, ValueError):
         return False
     return True
+
+
+_INSERT_NEWS_ITEM = """
+INSERT INTO gbf_news_item
+    (news_date, section, section_sort, sort, kind, item_id, count, label)
+VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8)
+"""
+
+_UPSERT_NEWS_PAGE = """
+INSERT INTO gbf_news_page (news_date, title, fetched_at)
+VALUES ($1, $2, now())
+ON CONFLICT (news_date) DO UPDATE SET
+    title = EXCLUDED.title,
+    fetched_at = now()
+"""
+
+
+def _day(value: str) -> _date:
+    """``2026-11-30`` → ``date``（asyncpg 不接受字符串直接绑 date 列）。"""
+    return _date.fromisoformat(value)
+
+
+async def save_news_day(pool: asyncpg.Pool, day: NewsDay) -> int:
+    """整日覆盖式写入一条更新记录；返回写入的条目数。"""
+    rows: list[tuple[Any, ...]] = []
+    for section_sort, section in enumerate(day.sections):
+        for sort, item in enumerate(section.items):
+            rows.append(
+                (
+                    _day(day.date),
+                    section.title,
+                    section_sort,
+                    sort,
+                    item.kind,
+                    item.item_id,
+                    item.count,
+                    item.label,
+                )
+            )
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(_UPSERT_NEWS_PAGE, _day(day.date), page_of(day.date))
+        await conn.execute(
+            "DELETE FROM gbf_news_item WHERE news_date = $1", _day(day.date)
+        )
+        if rows:
+            await conn.executemany(_INSERT_NEWS_ITEM, rows)
+    return len(rows)
+
+
+async def has_news_day(pool: asyncpg.Pool, date: str) -> bool:
+    """这一天是否已经入库。"""
+    exists = await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM gbf_news_page WHERE news_date = $1)",
+        _day(date),
+    )
+    return bool(exists)
+
+
+async def news_dates(pool: asyncpg.Pool, *, limit: int = 10) -> list[str]:
+    """库里已有的更新日期，最新在前。"""
+    rows = await pool.fetch(
+        "SELECT to_char(news_date, 'YYYY-MM-DD') AS day FROM gbf_news_page "
+        "ORDER BY news_date DESC LIMIT $1",
+        limit,
+    )
+    return [row["day"] for row in rows]
+
+
+async def load_news_day(pool: asyncpg.Pool, date: str) -> dict[str, Any] | None:
+    """读一条更新记录（只含 id，不含名字）。"""
+    rows = await pool.fetch(
+        "SELECT section, section_sort, sort, kind, item_id, count, label "
+        "FROM gbf_news_item WHERE news_date = $1 "
+        "ORDER BY section_sort, sort",
+        _day(date),
+    )
+    if not rows:
+        return None
+    sections: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for row in rows:
+        if current is None or current["title"] != row["section"]:
+            current = {"title": row["section"], "items": []}
+            sections.append(current)
+        current["items"].append(
+            {
+                "kind": row["kind"],
+                "id": row["item_id"],
+                "count": row["count"],
+                "label": row["label"],
+            }
+        )
+    return {"date": date, "sections": sections}

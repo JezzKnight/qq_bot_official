@@ -13,6 +13,15 @@ refresh:
   # 数据目录（相对项目根，或写绝对路径）；需先用 huijiwiki CLI 初始化过
   data_dir: data/gbf
 
+# 更新记录（「某天更新了什么」）轮询：只问 SMW 最近几天，有新日期才抓页面。
+# 环境变量可覆盖：GBF_NEWS_ENABLED / GBF_NEWS_INTERVAL_MINUTES
+news:
+  enabled: true
+  # 轮询间隔（分钟）
+  interval_minutes: 10
+  # 每次看最近几天（1 = 只看最新一天）
+  lookback: 2
+
 # 图片等二进制资产放哪：把缩略图/卡片传到对象存储，Bot 用时再取。
 # 所有游戏共用 bucket=game，各游戏一个前缀，避免互相踩。
 storage:
