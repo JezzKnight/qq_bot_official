@@ -44,6 +44,7 @@ class GbfConfig:
     news_enabled: bool = True
     news_interval_minutes: float = 10.0
     news_lookback: int = 2
+    news_card: bool = True
     #: 图片资产放哪：local=只在本地 thumbs/，s3=同时传到对象存储
     storage_backend: str = "local"
     s3_endpoint: str = ""
@@ -162,6 +163,7 @@ def load_gbf_config(path: str | Path | None = None) -> GbfConfig:
         news_enabled=news.enabled,
         news_interval_minutes=news.interval_minutes,
         news_lookback=news.lookback,
+        news_card=news.card,
         storage_backend=storage.backend,
         s3_endpoint=storage.endpoint,
         s3_bucket=storage.bucket,
@@ -175,6 +177,7 @@ class _News:
     enabled: bool = True
     interval_minutes: float = 10.0
     lookback: int = 2
+    card: bool = True
 
 
 def _parse_news(data: dict[str, Any]) -> _News:
@@ -215,7 +218,24 @@ def _parse_news(data: dict[str, Any]) -> _News:
     except (TypeError, ValueError) as exc:
         msg = f"config/gbf.yaml 的 news.lookback 必须是整数: {lookback!r}"
         raise GbfConfigError(msg) from exc
-    return _News(enabled=enabled, interval_minutes=interval, lookback=lookback)
+    card = _parse_news_card(section, default)
+    return _News(
+        enabled=enabled,
+        interval_minutes=interval,
+        lookback=lookback,
+        card=card,
+    )
+
+
+def _parse_news_card(section: dict[str, Any], default: _News) -> bool:
+    """news.card：默认开，``GBF_NEWS_CARD`` 可覆盖。"""
+    card = _as_bool(section.get("card"), "news.card", default=default.card)
+    raw_card = os.getenv("GBF_NEWS_CARD", "").strip().lower()
+    if raw_card in {"1", "true", "yes", "on"}:
+        return True
+    if raw_card in {"0", "false", "no", "off"}:
+        return False
+    return card
 
 
 @dataclass(frozen=True, slots=True)

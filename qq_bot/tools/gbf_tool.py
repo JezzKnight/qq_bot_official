@@ -9,7 +9,10 @@ handler 在文字回复之后发出，保证"先说结论，再附图"。
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING, Any
+
+import anyio
 
 from qq_bot.gbf.images import fetch_thumb
 from qq_bot.gbf.labels import ELEMENTS, RARITIES, WEAPON_KINDS
@@ -20,6 +23,7 @@ from qq_bot.gbf.news import (
     normalize_date,
     thumb_targets,
 )
+from qq_bot.gbf.news_card import font_file, render_news_card
 from qq_bot.gbf.query import (
     fetch_character,
     fetch_item,
@@ -36,6 +40,9 @@ if TYPE_CHECKING:
     from huijiwiki.services.gbf_config import GbfConfig
 
 _DESC_LIMIT = 120
+_CARD_THUMB_LIMIT = 10
+
+logger = logging.getLogger(__name__)
 
 
 def _num(value: Any) -> bool:
@@ -333,8 +340,55 @@ async def _queue_character_thumbs(
         "required": [],
     },
 )
+def _news_caption(record: dict[str, Any]) -> str:
+    """速报图配的一句话：日期 + 每个分类的条数与武器系列。"""
+    parts: list[str] = []
+    series: set[str] = set()
+    for section in record["sections"]:
+        items = [item for item in section["items"] if item.get("id") is not None]
+        if not items:
+            continue
+        series.update(
+            item["category"]
+            for item in items
+            if item.get("category") and item["category"] != "普通"
+        )
+        parts.append(f"{section['title']} {len(items)}")
+    tail = f"（{'、'.join(sorted(series))}）" if series else ""
+    return f"{record['date']} 更新：{'、'.join(parts)}{tail}"
+
+
+async def _render_news_card(record: dict[str, Any], config: Any) -> bytes | None:
+    """把一天更新画成一张速报图；没有中文字体或渲染失败时返回 None。"""
+    if not config.news_card or font_file() is None:
+        return None
+    thumbs: dict[tuple[str, int], bytes] = {}
+    pair_count = 0
+    for section in record["sections"]:
+        for item in section["items"]:
+            if (
+                not item.get("resolved")
+                or item.get("id") is None
+                or pair_count >= _CARD_THUMB_LIMIT
+            ):
+                continue
+            pair_count += 1
+            kind = item["kind"]
+            item_id = int(item["id"])
+            image = await fetch_thumb(
+                config, kind, item_id, 1 if kind == "character" else None
+            )
+            if image:
+                thumbs[(kind, item_id)] = image
+    try:
+        return await anyio.to_thread.run_sync(render_news_card, record, thumbs)
+    except Exception:
+        logger.warning("更新速报渲染失败", exc_info=True)
+        return None
+
+
 async def gbf_news(date: str = "") -> str:
-    """查询某一天的更新记录，返回事实清单并附带缩略图"""
+    """查询某一天的更新记录，返回事实清单并附带一张速报图（或缩略图）"""
     repo = await get_memory()
     if repo is None:
         return "GBF 数据库暂时不可用"
@@ -345,10 +399,17 @@ async def gbf_news(date: str = "") -> str:
     record, live = await get_news(pool, day)
     if record is None:
         return f"wiki 里没有 {day} 的更新记录（更新记录从 2019 年开始）。"
+    config = get_gbf_config()
+    card = await _render_news_card(record, config)
+    if card is not None:
+        queue_image(f"gbf-news-{day}.png", card)
+        caption = _news_caption(record)
+        if live:
+            caption += "\n（这条是刚刚从 wiki 实时抓取的）"
+        return caption
     text = describe(record)
     if live:
         text += "\n（这条是刚刚从 wiki 实时抓取的）"
-    config = get_gbf_config()
     for kind, item_id in thumb_targets(record):
         image = await fetch_thumb(config, kind, item_id)
         if image:
