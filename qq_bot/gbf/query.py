@@ -16,23 +16,38 @@ if TYPE_CHECKING:
 
 
 async def find_character(
-    pool: asyncpg.Pool, query: str, *, limit: int = 5
+    pool: asyncpg.Pool,
+    query: str,
+    *,
+    limit: int = 5,
+    element: str | None = None,
+    rarity: str | None = None,
 ) -> list[dict[str, Any]]:
-    """按名字/别名做检索：先精确命中，再按 trigram 相似度排序。"""
+    """按名字/别名做检索：先精确命中，再按 trigram 相似度排序。
+
+    ``element``（中文属性，如「风」）与 ``rarity``（SSR/SR/R）用来在同名多版本里
+    收窄——用户追问「风的那个」「水SR」时由工具传入。
+    """
     text = (query or "").strip().lower()
     if not text:
         return []
+    element = (element or "").strip() or None
+    rarity = (rarity or "").strip().upper() or None
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """
             SELECT character_id, name, name_jp, name_en, title_jp, element, rarity
             FROM gbf_character
-            WHERE lower(name) = $1
-               OR lower(name_jp) = $1
-               OR EXISTS (
-                   SELECT 1 FROM jsonb_array_elements_text(aliases) AS alias
-                   WHERE lower(alias) = $1
-               )
+            WHERE (
+                       lower(name) = $1
+                       OR lower(name_jp) = $1
+                       OR EXISTS (
+                           SELECT 1 FROM jsonb_array_elements_text(aliases) AS alias
+                           WHERE lower(alias) = $1
+                       )
+                   )
+              AND ($3::text IS NULL OR element = $3)
+              AND ($4::text IS NULL OR rarity = $4)
             ORDER BY CASE rarity
                          WHEN 'SSR' THEN 4 WHEN 'SR' THEN 3 WHEN 'R' THEN 2 ELSE 1
                      END DESC, character_id
@@ -40,6 +55,8 @@ async def find_character(
             """,
             text,
             limit,
+            element,
+            rarity,
         )
         if rows:
             return [dict(row) for row in rows]
@@ -49,11 +66,15 @@ async def find_character(
                    similarity(search_text, $1) AS score
             FROM gbf_character
             WHERE search_text % $1
+              AND ($3::text IS NULL OR element = $3)
+              AND ($4::text IS NULL OR rarity = $4)
             ORDER BY score DESC, character_id
             LIMIT $2
             """,
             text,
             limit,
+            element,
+            rarity,
         )
         return [dict(row) for row in rows]
 

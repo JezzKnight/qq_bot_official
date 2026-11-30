@@ -34,7 +34,19 @@ current_videos: contextvars.ContextVar[list[MediaRef] | None] = contextvars.Cont
 current_pending_sticker: contextvars.ContextVar[tuple[str, bytes] | None] = (
     contextvars.ContextVar("current_pending_sticker", default=None)
 )
-# 本轮待发送的图片 (文件名, bytes)：GBF 查询工具用，同样在文字之后发出
-current_pending_image: contextvars.ContextVar[tuple[str, bytes] | None] = (
-    contextvars.ContextVar("current_pending_image", default=None)
+# 本轮待发送的图片 [(文件名, bytes), ...]：工具只入队，handler 在文字之后按顺序发出。
+# 用列表而不是单值，是因为问「莉莉是谁」时可能有多个变体要一起摆出来让用户挑。
+_MAX_PENDING_IMAGES = 6
+current_pending_images: contextvars.ContextVar[list[tuple[str, bytes]] | None] = (
+    contextvars.ContextVar("current_pending_images", default=None)
 )
+
+
+def queue_image(name: str, data: bytes) -> None:
+    """把一张图追加到本轮队列；超过上限的静默丢弃，防止刷屏。"""
+    pending = current_pending_images.get()
+    if pending is None:
+        pending = []
+        current_pending_images.set(pending)
+    if len(pending) < _MAX_PENDING_IMAGES and all(n != name for n, _ in pending):
+        pending.append((name, data))

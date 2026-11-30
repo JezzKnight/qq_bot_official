@@ -8,7 +8,8 @@ handler 在文字回复之后发出，保证"先说结论，再附图"。
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+from typing import TYPE_CHECKING, Any
 
 from qq_bot.gbf.images import fetch_thumb
 from qq_bot.gbf.query import (
@@ -20,8 +21,11 @@ from qq_bot.gbf.query import (
 from qq_bot.services.gbf_config import get_gbf_config
 from qq_bot.services.memory_writing import get_memory
 
-from .context import current_pending_image
+from .context import queue_image
 from .registry import register_tool
+
+if TYPE_CHECKING:
+    from huijiwiki.services.gbf_config import GbfConfig
 
 ELEMENTS = {"1": "火", "2": "水", "3": "土", "4": "风", "5": "光", "6": "暗"}
 RARITIES = {"1": "N", "2": "R", "3": "SR", "4": "SSR"}
@@ -105,11 +109,17 @@ def format_weapon(row: dict[str, Any]) -> str:
     ]
     stats = []
     if _num(row.get("max_hp")) or _num(row.get("max_atk")):
-        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+        stats.append(
+            f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}"
+        )
     if _num(row.get("evo4_hp")) or _num(row.get("evo4_atk")):
-        stats.append(f"4★ HP {row.get('evo4_hp') or '-'} / 攻 {row.get('evo4_atk') or '-'}")
+        stats.append(
+            f"4★ HP {row.get('evo4_hp') or '-'} / 攻 {row.get('evo4_atk') or '-'}"
+        )
     if _num(row.get("evo5_hp")) or _num(row.get("evo5_atk")):
-        stats.append(f"5★ HP {row.get('evo5_hp') or '-'} / 攻 {row.get('evo5_atk') or '-'}")
+        stats.append(
+            f"5★ HP {row.get('evo5_hp') or '-'} / 攻 {row.get('evo5_atk') or '-'}"
+        )
     if stats:
         lines.append("- " + "；".join(stats))
     skills = row.get("skill_names") or []
@@ -130,7 +140,9 @@ def format_summon(row: dict[str, Any]) -> str:
         lines.append(f"- 声优：{row['cv']}")
     stats = []
     if _num(row.get("max_hp")) or _num(row.get("max_atk")):
-        stats.append(f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}")
+        stats.append(
+            f"0破 HP {row.get('max_hp') or '-'} / 攻 {row.get('max_atk') or '-'}"
+        )
     data = row.get("data") or {}
     evo4_hp, evo4_atk = data.get("evo4_hp"), data.get("evo4_atk")
     if _num(evo4_hp) or _num(evo4_atk):
@@ -155,8 +167,12 @@ def format_summon(row: dict[str, Any]) -> str:
         "名字支持中文/日文/英文与常用昵称。\n\n"
         "## 规则\n"
         "- 返回的是 wiki 上的事实数据，回答时以此为准，不要凭模型记忆补充。\n"
-        "- 工具会顺带附一张 280x160 的缩略图，会在你的文字之后自动发出；"
-        "正文里不要写「图片已发送」之类的话，也不要描述图片内容。\n"
+        "- 名字对应多个版本时，工具只回版本清单和几张缩略图，不会展开资料；"
+        "先把清单转述给对方并问是哪个版本，等对方确认再带 element 重新查。\n"
+        "- 只有对方问「是谁 / 长什么样 / 要图」时才附带缩略图；已在聊技能、配队、"
+        "强度这类细节时传 with_image=false，别重复发同一张头像。\n"
+        "- 图会跟在这条文字后面自动发出；正文里不要写「图片已发送」之类的话，"
+        "也不要描述图片内容。\n"
         "- 查不到就直说没找到，不要编。\n"
     ),
     parameters={
@@ -171,37 +187,92 @@ def format_summon(row: dict[str, Any]) -> str:
                 "type": "string",
                 "description": "名字或昵称，例如「莉莉」「禁圣之魔腕」「柔风兔」",
             },
+            "element": {
+                "type": "string",
+                "enum": ["火", "水", "土", "风", "光", "暗"],
+                "description": (
+                    "可选：同名角色有多个属性版本时用来收窄。"
+                    "用户说「风的那只」「水的」时传对应属性，只传中文属性名。"
+                ),
+            },
+            "rarity": {
+                "type": "string",
+                "enum": ["SSR", "SR", "R"],
+                "description": "可选：用户用稀有度区分版本时传（如「水SR」）。",
+            },
+            "with_image": {
+                "type": "boolean",
+                "description": (
+                    "是否附带缩略图，默认 true。只在对方问「是谁 / 长什么样 / 看看」时用 true；"
+                    "只是追问技能、配队、强度这类细节时传 false，避免重复发图。"
+                ),
+            },
         },
         "required": ["kind", "name"],
     },
 )
-async def gbf_lookup(kind: str, name: str) -> str:
+async def gbf_lookup(
+    kind: str,
+    name: str,
+    element: str | None = None,
+    rarity: str | None = None,
+    *,
+    with_image: bool = True,
+) -> str:
     """查询 GBF 角色 / 武器 / 召唤石，返回文字资料并附带缩略图"""
     repo = await get_memory()
     if repo is None:
         return "GBF 数据库暂时不可用"
     pool = repo.pool
-
     if kind == "character":
-        rows = await find_character(pool, name)
-        if not rows:
-            return f"wiki 数据里没有找到角色「{name}」"
-        item_id = int(rows[0]["character_id"])
-        record = await fetch_character(pool, item_id)
-        text = format_character(record) if record else ""
-        variant = 1
-    elif kind in {"weapon", "summon"}:
-        rows = await find_item(pool, kind, name)
-        if not rows:
-            what = "武器" if kind == "weapon" else "召唤石"
-            return f"wiki 数据里没有找到{what}「{name}」"
-        item_id = int(rows[0]["item_id"])
-        record = await fetch_item(pool, kind, item_id)
-        text = (format_weapon if kind == "weapon" else format_summon)(record or {})
-        variant = None
-    else:
-        return f"不支持的类型：{kind}"
+        return await _lookup_character(
+            pool, name, element, rarity, with_image=with_image
+        )
+    if kind in {"weapon", "summon"}:
+        return await _lookup_item(pool, kind, name, with_image=with_image)
+    return f"不支持的类型：{kind}"
 
+
+async def _lookup_character(
+    pool: Any,
+    name: str,
+    element: str | None,
+    rarity: str | None,
+    *,
+    with_image: bool,
+) -> str:
+    rows = await find_character(pool, name, element=element, rarity=rarity)
+    if not rows:
+        hint = "".join(filter(None, [element, rarity]))
+        hint = f"（{hint}）" if hint else ""
+        return f"wiki 数据里没有找到角色「{name}」{hint}"
+    if len(rows) > 1:
+        if with_image:
+            await _queue_character_thumbs(get_gbf_config(), rows, limit=4)
+        return _variant_question(name, rows)
+
+    item_id = int(rows[0]["character_id"])
+    record = await fetch_character(pool, item_id)
+    text = format_character(record) if record else ""
+    image = (
+        await fetch_thumb(get_gbf_config(), "character", item_id, 1)
+        if with_image
+        else None
+    )
+    if image:
+        queue_image(f"gbf-character-{item_id}.jpg", image)
+    return text or f"没有取到「{name}」的详细资料"
+
+
+async def _lookup_item(pool: Any, kind: str, name: str, *, with_image: bool) -> str:
+    rows = await find_item(pool, kind, name)
+    if not rows:
+        what = "武器" if kind == "weapon" else "召唤石"
+        return f"wiki 数据里没有找到{what}「{name}」"
+    item_id = int(rows[0]["item_id"])
+    record = await fetch_item(pool, kind, item_id)
+    formatter = format_weapon if kind == "weapon" else format_summon
+    text = formatter(record or {})
     if len(rows) > 1:
         others = "、".join(
             f"{row.get('name') or ''}({_label(ELEMENTS, row.get('element'))}"
@@ -209,9 +280,36 @@ async def gbf_lookup(kind: str, name: str) -> str:
             for row in rows[1:4]
         )
         text += f"\n\n（还有相近条目：{others}）"
-
-    config = get_gbf_config()
-    image = await fetch_thumb(config, kind, item_id, variant)
+    image = await fetch_thumb(get_gbf_config(), kind, item_id) if with_image else None
     if image:
-        current_pending_image.set((f"gbf-{kind}-{item_id}.jpg", image))
+        queue_image(f"gbf-{kind}-{item_id}.jpg", image)
     return text or f"没有取到「{name}」的详细资料"
+
+
+def _variant_question(name: str, rows: list[dict[str, Any]]) -> str:
+    """同名多版本时只给清单，不展开任何一版的资料。"""
+    lines = [f"「{name}」在 wiki 里有 {len(rows)} 个版本："]
+    lines.extend(
+        f"- {_label(ELEMENTS, row.get('element'))}"
+        f"{_label(RARITIES, row.get('rarity'))}"
+        f" {row.get('name') or ''}（{row.get('title_jp') or '无日文头衔'}）"
+        for row in rows
+    )
+    lines.append("你要问哪个版本？")
+    return "\n".join(lines)
+
+
+async def _queue_character_thumbs(
+    config: GbfConfig, rows: list[dict[str, Any]], limit: int = 3
+) -> None:
+    """命中多个版本时每个版本各发一张缩略图，让用户自己认。"""
+    picked = rows[:limit]
+    images = await asyncio.gather(
+        *(
+            fetch_thumb(config, "character", int(row["character_id"]), 1)
+            for row in picked
+        )
+    )
+    for row, image in zip(picked, images, strict=True):
+        if image:
+            queue_image(f"gbf-character-{int(row['character_id'])}.jpg", image)

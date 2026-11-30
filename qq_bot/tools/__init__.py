@@ -3,12 +3,13 @@
 from .context import (
     SearchTracker,
     current_images,
-    current_pending_image,
+    current_pending_images,
     current_pending_sticker,
     current_scope,
     current_search_tracker,
     current_sender_name,
     current_videos,
+    queue_image,
 )
 from .gbf_tool import gbf_lookup
 from .query_chat_history import query_chat_history
@@ -25,7 +26,7 @@ __all__ = [
     "TOOLS",
     "SearchTracker",
     "current_images",
-    "current_pending_image",
+    "current_pending_images",
     "current_pending_sticker",
     "current_scope",
     "current_search_tracker",
@@ -34,6 +35,7 @@ __all__ = [
     "gbf_lookup",
     "get_tools_schema",
     "query_chat_history",
+    "queue_image",
     "recall_memory",
     "register_tool",
     "save_glossary",

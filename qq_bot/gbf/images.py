@@ -36,6 +36,17 @@ def thumb_name(kind: str, item_id: int, variant: int | None = None) -> str:
     return f"{item_id}.jpg"
 
 
+def s3_key(
+    config: GbfConfig, kind: str, item_id: int, variant: int | None = None
+) -> str:
+    """对象存储里的对象名。
+
+    wiki 上的文件名带 ``M_`` 前缀（``M_3040147000_01.jpg``），构建阶段上传时
+    保留了它，运行期读取必须用同一个名字，否则会拿到 NoSuchKey。
+    """
+    return f"{config.s3_prefix}/{CATALOGS[kind]}/M_{thumb_name(kind, item_id, variant)}"
+
+
 def local_thumb(
     root: Path, kind: str, item_id: int, variant: int | None = None
 ) -> Path:
@@ -50,7 +61,9 @@ def _remember(key: tuple[str, int, int], data: bytes) -> bytes:
     return data
 
 
-def _s3_get(config: GbfConfig, kind: str, item_id: int) -> bytes | None:
+def _s3_get(
+    config: GbfConfig, kind: str, item_id: int, variant: int | None = None
+) -> bytes | None:
     """同步 GET 一张图（cached global client，boto3 client 本身线程安全）。"""
     global _S3_CLIENT  # noqa: PLW0603 - 全进程共用一个连接池
     if _S3_CLIENT is None:
@@ -63,7 +76,7 @@ def _s3_get(config: GbfConfig, kind: str, item_id: int) -> bytes | None:
             aws_access_key_id=__import__("os").getenv("S3_ACCESS_KEY", ""),
             aws_secret_access_key=__import__("os").getenv("S3_SECRET_KEY", ""),
         )
-    key = f"{config.s3_prefix}/{CATALOGS[kind]}/{thumb_name(kind, item_id)}"
+    key = s3_key(config, kind, item_id, variant)
     try:
         obj = _S3_CLIENT.get_object(Bucket=config.s3_bucket, Key=key)
         return obj["Body"].read()
@@ -87,7 +100,7 @@ async def fetch_thumb(
         return _remember(key, path.read_bytes())
     if not config.storage_enabled:
         return None
-    data = await anyio.to_thread.run_sync(_s3_get, config, kind, item_id)
+    data = await anyio.to_thread.run_sync(_s3_get, config, kind, item_id, variant)
     return _remember(key, data) if data else None
 
 
