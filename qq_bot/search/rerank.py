@@ -10,7 +10,7 @@ import re
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -69,7 +69,14 @@ def normalize_url(url: str) -> str:
     parsed = urlparse(url.strip())
     netloc = parsed.netloc.lower()
     path = parsed.path.rstrip("/") or "/"
-    return urlunparse((parsed.scheme.lower(), netloc, path, "", "", ""))
+    # NGA 的帖子都挂在 read.php 下，靠 tid 区分；直接丢掉 query 会把所有帖子
+    # 当成同一条，导致一个域名只能留下第一篇。
+    query = ""
+    if netloc.endswith(("nga.cn", "ngabbs.com")):
+        tid = (parse_qs(parsed.query).get("tid") or [""])[0]
+        if tid:
+            query = f"tid={tid}"
+    return urlunparse((parsed.scheme.lower(), netloc, path, "", query, ""))
 
 
 def _domain(url: str) -> str:

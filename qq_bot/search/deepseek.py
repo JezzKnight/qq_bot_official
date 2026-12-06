@@ -67,7 +67,11 @@ class DeepSeekSearchProvider:
             "Content-Type": "application/json",
         }
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            # trust_env=False：本机 NO_PROXY 里的 IPv6 通配（[ff00::*]）会让
+            # httpx 解析代理时抛 InvalidURL；搜索 API 直连即可。
+            async with httpx.AsyncClient(
+                timeout=self._timeout, trust_env=False
+            ) as client:
                 response = await client.post(
                     self._base_url,
                     headers=headers,

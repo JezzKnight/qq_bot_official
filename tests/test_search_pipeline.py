@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Self, cast
 
 from qq_bot.ai.types import ChatResponse
 from qq_bot.search.cache import SearchCache
@@ -12,6 +12,7 @@ from qq_bot.search.rerank import (
     build_context,
     clean_snippet,
     dedupe_and_rerank,
+    normalize_url,
     published_timestamp,
     sort_by_recency,
 )
@@ -98,6 +99,67 @@ def test_dedupe_and_rerank_prefers_diverse_domains() -> None:
     assert len(ranked) == 2
     assert len({item.url for item in ranked}) == 2
     assert len({item.url.split("/")[2] for item in ranked}) == 2
+
+
+def test_normalize_url_keeps_nga_thread_id() -> None:
+    first = normalize_url("https://bbs.nga.cn/read.php?tid=100&rand=1")
+    same = normalize_url("https://bbs.nga.cn/read.php?tid=100&pid=2&page=3")
+    other = normalize_url("https://bbs.nga.cn/read.php?tid=200")
+
+    assert first == same
+    assert first != other
+    assert "tid=100" in first
+
+
+def test_dedupe_keeps_distinct_nga_threads() -> None:
+    items = [
+        SearchItem("无限HL 配队", "https://bbs.nga.cn/read.php?tid=1&rand=1", "配队"),
+        SearchItem("无限HL 低配", "https://bbs.nga.cn/read.php?tid=2&rand=2", "配队"),
+        SearchItem("无限HL 5T", "https://bbs.nga.cn/read.php?tid=3&rand=3", "配队"),
+        SearchItem("无限HL wiki", "https://gbf.huijiwiki.com/wiki/Boss/无限HL", "配队"),
+    ]
+
+    ranked = dedupe_and_rerank(items, "无限HL 配队", limit=3)
+
+    assert sum("nga.cn" in item.url for item in ranked) == 2
+    assert len({item.url for item in ranked}) == 3
+
+
+class _FakeSearchResponse:
+    status_code = 200
+    text = ""
+
+    @staticmethod
+    def json() -> dict[str, object]:
+        return {"results": []}
+
+
+class _FakeSearchClient:
+    def __init__(self, **kwargs: object) -> None:
+        self.kwargs = kwargs
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def post(self, *_args: object, **_kwargs: object) -> _FakeSearchResponse:
+        return _FakeSearchResponse()
+
+
+async def test_deepseek_search_disables_env_proxy(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_client(**kwargs: object) -> _FakeSearchClient:
+        captured.update(kwargs)
+        return _FakeSearchClient(**kwargs)
+
+    monkeypatch.setattr("qq_bot.search.deepseek.httpx.AsyncClient", fake_client)
+    provider = DeepSeekSearchProvider("test-key")
+    await provider.search("无限HL 配队")
+
+    assert captured["trust_env"] is False
 
 
 def test_build_context_numbers_sources() -> None:
