@@ -101,6 +101,15 @@ def test_dedupe_and_rerank_prefers_diverse_domains() -> None:
     assert len({item.url.split("/")[2] for item in ranked}) == 2
 
 
+def test_dedupe_and_rerank_uses_provider_score() -> None:
+    items = [
+        SearchItem("赛程 A", "https://a.com/1", "赛程", score=0.1),
+        SearchItem("赛程 B", "https://a.com/2", "赛程", score=1.0),
+    ]
+    ranked = dedupe_and_rerank(items, "赛程", limit=2)
+    assert ranked[0].url == "https://a.com/2"
+
+
 def test_normalize_url_keeps_nga_thread_id() -> None:
     first = normalize_url("https://bbs.nga.cn/read.php?tid=100&rand=1")
     same = normalize_url("https://bbs.nga.cn/read.php?tid=100&pid=2&page=3")
@@ -202,6 +211,23 @@ async def test_run_uses_deepseek_summary_only() -> None:
     assert deepseek.calls[0]["need_content"] is False
     assert "[S1]" in outcome.context
     assert len(outcome.context) <= 5000
+
+
+async def test_run_raw_keeps_batches_per_query() -> None:
+    deepseek = FakeDeepSeek()
+    batches = await _pipeline(deepseek=deepseek).run_raw(["a", "b"])
+    assert len(batches) == 2
+    assert all(len(batch) == 3 for batch in batches)
+    assert [call["query"] for call in deepseek.calls] == ["a", "b"]
+
+
+async def test_run_deep_requests_page_content() -> None:
+    deepseek = FakeDeepSeek()
+    outcome = await _pipeline(deepseek=deepseek).run(
+        "老七 2T 到线 阵容", mode="deep"
+    )
+    assert outcome.mode == "deep"
+    assert deepseek.calls[0]["need_content"] is True
 
 
 async def test_cache_avoids_duplicate_deepseek_calls() -> None:

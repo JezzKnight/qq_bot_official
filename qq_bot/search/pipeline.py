@@ -45,12 +45,13 @@ class SearchPipeline:
         self,
         question: str,
         *,
-        mode: str = "auto",  # noqa: ARG002 —— 保留工具 schema 的兼容参数
+        mode: str = "auto",
         force_refresh: bool = False,
         time_range: str | None = None,
     ) -> SearchOutcome:
         started = time.perf_counter()
-        outcome = SearchOutcome(question=question, mode="fast")
+        deep = mode == "deep"
+        outcome = SearchOutcome(question=question, mode="deep" if deep else "fast")
         if not question.strip():
             outcome.error = "问题为空"
             return outcome
@@ -61,6 +62,7 @@ class SearchPipeline:
             time_range=time_range,
             force_refresh=force_refresh,
             started=started,
+            deep=deep,
         )
 
     async def run_retry(
@@ -94,7 +96,34 @@ class SearchPipeline:
             time_range=None,
             force_refresh=force_refresh,
             started=started,
+            deep=False,
         )
+
+    async def run_raw(
+        self, queries: list[str], *, mode: str = "fast"
+    ) -> list[list[SearchItem]]:
+        """并行搜索并保留每个 query 的原始相关度顺序，供专用检索工具合并。
+
+        通用搜索走 ``run``（带域名配额）；GBF 这类需要多个 NGA 帖的场景用这个，
+        避免单域名上限把最相关的第二、第三篇帖子挤掉。
+        """
+        deep = mode == "deep"
+        unique = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+        if not unique:
+            return []
+        batches = await asyncio.gather(
+            *(
+                self._search(
+                    query,
+                    question=" ".join(unique),
+                    time_range=None,
+                    force_refresh=False,
+                    deep=deep,
+                )
+                for query in unique
+            )
+        )
+        return [batch for batch, _, _ in batches]
 
     async def _run_queries(  # noqa: PLR0913
         self,
@@ -105,6 +134,7 @@ class SearchPipeline:
         time_range: str | None,
         force_refresh: bool,
         started: float,
+        deep: bool,
     ) -> SearchOutcome:
         unique_queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
         if not unique_queries:
@@ -121,6 +151,7 @@ class SearchPipeline:
                     question=question,
                     time_range=time_range,
                     force_refresh=force_refresh,
+                    deep=deep,
                 )
                 for query in unique_queries
             )
@@ -157,10 +188,11 @@ class SearchPipeline:
         question: str,
         time_range: str | None,
         force_refresh: bool,
+        deep: bool,
     ) -> tuple[list[SearchItem], str, bool]:
         key = make_cache_key(
             query,
-            depth="deepseek",
+            depth="deepseek-content" if deep else "deepseek",
             max_results=_FAST_RESULTS,
             time_range=time_range,
         )
@@ -172,7 +204,7 @@ class SearchPipeline:
             items = await self._provider.search(
                 query,
                 count=_FAST_RESULTS,
-                need_content=False,
+                need_content=deep,
                 ori_question=question,
             )
         except Exception as exc:  # noqa: BLE001 —— provider 失败要转成工具可读错误

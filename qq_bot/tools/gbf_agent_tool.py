@@ -17,6 +17,7 @@ _AGENT_TOOLS = (
     "gbf_lookup",
     "gbf_candidates",
     "gbf_boss",
+    "gbf_search",
     "gbf_news",
     "search",
 )

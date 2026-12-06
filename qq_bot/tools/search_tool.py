@@ -57,6 +57,8 @@ async def _get_pipeline() -> SearchPipeline:
         "以及任何具体数字/日期/版本号/名次。"
         "带「最新、现在、今年、最近」的问题必须先查，不要凭印象回答。"
         "query 尽量具体，带对象、时间、地区；结果不足时系统会自动换关键词补查一次。"
+        "配队、轴、具体配置这类需要细节的问题用 mode=deep 取正文；"
+        "一般事实查询用默认 fast。"
     ),
     parameters={
         "type": "object",
@@ -65,6 +67,14 @@ async def _get_pipeline() -> SearchPipeline:
                 "type": "string",
                 "description": (
                     "搜索关键词，尽量具体，带时间、对象、地区；不要只写整句问题。"
+                ),
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["fast", "deep"],
+                "description": (
+                    "fast=只取摘要，快；deep=取网页正文，适合配队/轴/具体配置。"
+                    "默认 fast。"
                 ),
             },
         },

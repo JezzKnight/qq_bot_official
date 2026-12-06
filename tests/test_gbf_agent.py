@@ -86,6 +86,7 @@ def test_agent_tools_are_retrieval_first() -> None:
     from qq_bot.tools.gbf_agent_tool import _AGENT_TOOLS
 
     assert "gbf_boss" in _AGENT_TOOLS
+    assert "gbf_search" in _AGENT_TOOLS
     assert "search" in _AGENT_TOOLS
     assert "gbf_team" not in _AGENT_TOOLS
     assert "gbf_alternatives" not in _AGENT_TOOLS
