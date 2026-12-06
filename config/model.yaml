@@ -75,3 +75,14 @@ models:
     api_model: glm-5.3-flash
     base_url: https://opencode.ai/inference/openai/v1
     api_key_env: OPENCODE_API_KEY
+  # ── OpenCode Go（订阅制；端点与 API 余额不同，必须带 x-opencode-session）──
+  - name: ocg-deepseek-v41-flash
+    api_model: deepseek-v4.1-flash
+    base_url: https://opencode.ai/inference/go/v1
+    api_key_env: OPENCODE_API_KEY
+    params:
+      max_tokens: 8192
+  - name: ocg-glm-5.3-flash
+    api_model: glm-5.3-flash
+    base_url: https://opencode.ai/inference/go/v1
+    api_key_env: OPENCODE_API_KEY
