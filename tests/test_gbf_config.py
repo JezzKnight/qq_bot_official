@@ -106,7 +106,7 @@ def test_agent_defaults_when_missing(tmp_path: Path) -> None:
     cfg = load_gbf_config(tmp_path / "nope.yaml")
     assert cfg.agent_enabled is True
     assert cfg.agent_model == ""
-    assert cfg.agent_max_rounds == 4
+    assert cfg.agent_max_rounds == 8
 
 
 def test_agent_yaml_and_env_override(

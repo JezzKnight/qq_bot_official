@@ -82,6 +82,15 @@ def test_gbf_agent_tool_description_routes_all_gbf_topics() -> None:
     assert "专属子代理" in description
 
 
+def test_agent_tools_are_retrieval_first() -> None:
+    from qq_bot.tools.gbf_agent_tool import _AGENT_TOOLS
+
+    assert "gbf_boss" in _AGENT_TOOLS
+    assert "search" in _AGENT_TOOLS
+    assert "gbf_team" not in _AGENT_TOOLS
+    assert "gbf_alternatives" not in _AGENT_TOOLS
+
+
 def test_gbf_tool_names_switch_with_agent_flag(monkeypatch) -> None:
     class _Cfg:
         def __init__(self, *, enabled: bool) -> None:

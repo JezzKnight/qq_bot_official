@@ -16,8 +16,7 @@ from .registry import TOOLS, get_tools_schema, register_tool
 _AGENT_TOOLS = (
     "gbf_lookup",
     "gbf_candidates",
-    "gbf_team",
-    "gbf_alternatives",
+    "gbf_boss",
     "gbf_news",
     "search",
 )

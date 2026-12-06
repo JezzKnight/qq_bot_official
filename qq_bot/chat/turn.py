@@ -85,7 +85,7 @@ def gbf_tool_names() -> list[str]:
     """GBF 工具入口：子代理开启时只暴露 gbf_agent，关闭时回退直接工具。"""
     if get_gbf_config().agent_enabled:
         return ["gbf_agent"]
-    return ["gbf_lookup", "gbf_candidates", "gbf_team", "gbf_alternatives"]
+    return ["gbf_lookup", "gbf_candidates", "gbf_boss", "gbf_news", "search"]
 
 
 async def _download_images(incoming: Incoming) -> list[Any]:

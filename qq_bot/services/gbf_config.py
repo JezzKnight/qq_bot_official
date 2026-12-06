@@ -51,7 +51,7 @@ class GbfConfig:
     #: GBF 子代理：开关、模型覆盖（留空=默认模型）、最大工具轮数
     agent_enabled: bool = True
     agent_model: str = ""
-    agent_max_rounds: int = 4
+    agent_max_rounds: int = 8
     #: 图片资产放哪：local=只在本地 thumbs/，s3=同时传到对象存储
     storage_backend: str = "local"
     s3_endpoint: str = ""
@@ -253,7 +253,7 @@ def _parse_news_card(section: dict[str, Any], default: _News) -> bool:
 class _Agent:
     enabled: bool = True
     model: str = ""
-    max_rounds: int = 4
+    max_rounds: int = 8
 
 
 def _parse_agent(data: dict[str, Any]) -> _Agent:

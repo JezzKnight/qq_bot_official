@@ -20,7 +20,7 @@ class GbfSubAgent(BaseSubAgent):
         model: str,
         tool_registry: dict[str, dict],
         usage_recorder: UsageRecorder | None = None,
-        max_rounds: int = 4,
+        max_rounds: int = 8,
     ) -> None:
         super().__init__(
             client=client,
