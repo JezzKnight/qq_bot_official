@@ -108,6 +108,18 @@ def test_find_raid_new_high_difficulty() -> None:
     assert find_raid("迪亚斯珀拉").element == "水"
 
 
+def test_siete_first_turn_does_not_recommend_sun() -> None:
+    """老七开场徽记会重置召唤 CD，1T 轴不能写「召唤太阳」。"""
+    raid = find_raid("老七")
+    assert raid is not None
+    play = next(play for play in raid.plays if "1T蓝箱" in play.tags)
+
+    rotation = "\n".join(play.rotation)
+    assert "召唤 サン" not in rotation
+    assert "召不出太阳" in rotation
+    assert any("召唤石使用间隔重置" in line for line in raid.mechanics)
+
+
 async def test_raid_returns_mechanics_and_playstyles(db) -> None:
     await _seed_siete(db)
     result = await build_team(db, boss="老七", playstyle="速刷")
