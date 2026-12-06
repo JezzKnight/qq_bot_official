@@ -59,6 +59,8 @@ HEADER_H = 248
 SECTION_GAP = 24
 TITLE_H = 56
 ITEM_H = 102
+TEXT_H = 62
+MAX_ROWS_PER_SECTION = 10
 FOOTER_H = 86
 THUMB_SIZE = (168, 94)
 
@@ -150,8 +152,15 @@ def _item_color(item: dict[str, Any]) -> tuple[int, int, int]:
 
 
 def _item_name(item: dict[str, Any]) -> str:
+    if item["kind"] == "misc":
+        count = int(item.get("count") or 1)
+        label = str(item.get("label") or "")
+        return f"{label}（{count} 张）" if label else f"{count} 张"
     if item.get("resolved") and item.get("name"):
         return str(item["name"])
+    hint = item.get("name_hint")
+    if hint:
+        return str(hint)
     label = item.get("label") or f"{item.get('kind', '')} {item.get('id', '')}"
     return f"待补全（{label}）"
 
@@ -163,6 +172,8 @@ def _item_meta(item: dict[str, Any]) -> str:
             item.get("element") or "",
             item.get("rarity") or "",
             item.get("weapon_kind") or "",
+            item.get("tag") or "",
+            item.get("character") or "",
         )
         if value
     ]
@@ -171,6 +182,8 @@ def _item_meta(item: dict[str, Any]) -> str:
 
 def _item_tag(item: dict[str, Any]) -> str:
     category = item.get("category") or ""
+    if item.get("kind") == "skin":
+        return str(category)
     return category if category in TAGS else ""
 
 
@@ -184,13 +197,40 @@ def _weekday(value: str) -> str:
 
 def _visible_items(
     sections: list[dict[str, Any]],
-) -> list[tuple[str, list[dict[str, Any]]]]:
-    blocks: list[tuple[str, list[dict[str, Any]]]] = []
+) -> list[tuple[str, list[dict[str, Any]], int]]:
+    blocks: list[tuple[str, list[dict[str, Any]], int]] = []
     for section in sections:
-        items = [item for item in section["items"] if item.get("id") is not None]
+        items = list(section["items"])
+        total = len(items)
+        if total > MAX_ROWS_PER_SECTION:
+            rest = total - MAX_ROWS_PER_SECTION
+            items = items[:MAX_ROWS_PER_SECTION]
+            items.append(
+                {
+                    "kind": "text",
+                    "id": None,
+                    "name": f"其余 {rest} 个未展开",
+                    "text": True,
+                    "resolved": True,
+                    "count": 1,
+                }
+            )
         if items:
-            blocks.append((section["title"], items))
+            blocks.append((section["title"], items, total))
     return blocks
+
+
+_TEXT_KINDS = {"raid", "job", "quest", "text", "misc"}
+
+
+def _is_text_row(item: dict[str, Any]) -> bool:
+    return (
+        bool(item.get("text")) or item["kind"] in _TEXT_KINDS or item.get("id") is None
+    )
+
+
+def _row_height(item: dict[str, Any]) -> int:
+    return TEXT_H if _is_text_row(item) else ITEM_H
 
 
 def _fit_name(draw: ImageDraw.ImageDraw, text: str, width: int) -> str:
@@ -272,6 +312,46 @@ def _draw_item(
         )
 
 
+def _wrap(draw: ImageDraw.ImageDraw, text: str, font: Any, width: int) -> list[str]:
+    lines: list[str] = []
+    current = ""
+    for char in text:
+        if _text_width(draw, current + char, font) > width:
+            lines.append(current)
+            current = char
+        else:
+            current += char
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _draw_text_row(draw: ImageDraw.ImageDraw, item: dict[str, Any], y: int) -> None:
+    """没有缩略图的条目（皮肤/职业/副本/说明）画成一行带圆点的文字。"""
+    color = _item_color(item)
+    dot_y = y + 22
+    draw.ellipse((PAD + 6, dot_y - 5, PAD + 16, dot_y + 5), fill=color)
+    font = _font(24)
+    text = _item_name(item)
+    tag = _item_tag(item)
+    room = WIDTH - PAD * 2 - 40 - (_text_width(draw, tag, _font(18)) + 24 if tag else 0)
+    lines = _wrap(draw, text, font, room)[:2]
+    for index, line in enumerate(lines):
+        draw.text((PAD + 34, y + 12 + index * 30), line, font=font, fill=TEXT)
+    if tag:
+        tag_font = _font(18, bold=True)
+        tag_w = _text_width(draw, tag, tag_font) + 20
+        chip_x = WIDTH - PAD - tag_w
+        draw.rounded_rectangle(
+            (chip_x, y + 20, chip_x + tag_w, y + 48),
+            radius=14,
+            fill=CHIP_BG,
+            outline=color,
+            width=1,
+        )
+        draw.text((chip_x + 10, y + 34), tag, font=tag_font, fill=color, anchor="lm")
+
+
 def _draw_footer(draw: ImageDraw.ImageDraw, height: int) -> None:
     y = height - FOOTER_H + 30
     draw.line((PAD, y - 18, WIDTH - PAD, y - 18), fill=LINE, width=1)
@@ -293,7 +373,8 @@ def render_news_card(
     thumbs = thumbs or {}
     blocks = _visible_items(day["sections"])
     height = HEADER_H + sum(
-        TITLE_H + len(items) * ITEM_H + SECTION_GAP for _, items in blocks
+        TITLE_H + sum(_row_height(item) for item in items) + SECTION_GAP
+        for _, items, _ in blocks
     )
     height = max(height + FOOTER_H, 520)
 
@@ -312,23 +393,26 @@ def render_news_card(
     _draw_header(draw, day)
 
     y = HEADER_H
-    for title, items in blocks:
+    for title, items, total in blocks:
         display = SECTION_TITLES.get(title, title)
         title_font = _font(30, bold=True)
         draw.text((PAD, y), display, font=title_font, fill=TEXT)
         draw.text(
             (PAD + _text_width(draw, display, title_font) + 12, y + 8),
-            f"{len(items)}",
+            f"{total}",
             font=_font(20),
             fill=FAINT,
         )
         draw.line((PAD, y + 46, WIDTH - PAD, y + 46), fill=LINE, width=1)
         y += TITLE_H
         for item in items:
-            _draw_item(
-                canvas, draw, item, thumbs.get((item["kind"], int(item["id"]))), y
-            )
-            y += ITEM_H
+            if _is_text_row(item):
+                _draw_text_row(draw, item, y)
+            else:
+                _draw_item(
+                    canvas, draw, item, thumbs.get((item["kind"], int(item["id"]))), y
+                )
+            y += _row_height(item)
         y += SECTION_GAP
 
     _draw_footer(draw, height)
