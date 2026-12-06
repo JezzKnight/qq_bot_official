@@ -49,6 +49,9 @@ _CHARACTER_COLUMNS = (
     "release_date",
     "page",
     "ability_revid",
+    "roles",
+    "tags",
+    "tag_counts",
 )
 
 _ABILITY_COLUMNS = (
@@ -96,13 +99,187 @@ class LoadStats:
         return (
             f"角色 {self.characters} 条、能力 {self.abilities} 条、"
             f"武器 {self.weapons} 条、召唤石 {self.summons} 条、"
-            f"清理 {self.deleted} 条、数据版本 {self.data_version}"
+            f"清理 {self.deleted} 条、"
+            f"数据版本 {self.data_version}"
         )
+
+
+_UPSERT_BOSS = """
+INSERT INTO gbf_boss (
+    boss_key, title, element, level, hp, defense, ct, weak_resist,
+    preamble, party_size, rank, drops, boss_id, boss_name, info, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
+ON CONFLICT (boss_key) DO UPDATE SET
+    element = EXCLUDED.element, level = EXCLUDED.level, hp = EXCLUDED.hp,
+    defense = EXCLUDED.defense, ct = EXCLUDED.ct,
+    weak_resist = EXCLUDED.weak_resist, preamble = EXCLUDED.preamble,
+    party_size = EXCLUDED.party_size, rank = EXCLUDED.rank,
+    drops = EXCLUDED.drops, boss_id = EXCLUDED.boss_id,
+    boss_name = EXCLUDED.boss_name, info = EXCLUDED.info, updated_at = now()
+"""
+
+_INSERT_BOSS_ACTION = """
+INSERT INTO gbf_boss_action (
+    boss_key, sort, phase, trigger, name_chs, name_jp, body
+) VALUES ($1,$2,$3,$4,$5,$6,$7)
+"""
+
+
+async def save_boss(
+    pool: asyncpg.Pool, boss_key: str, title: str, record: dict[str, Any]
+) -> int:
+    """保存一个 Boss 页；动作整体替换。返回写入的特动数。"""
+    actions = record.get("actions") or []
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            _UPSERT_BOSS,
+            boss_key,
+            title,
+            str(record.get("element") or ""),
+            str(record.get("level") or ""),
+            str(record.get("hp") or ""),
+            str(record.get("defense") or ""),
+            str(record.get("ct") or ""),
+            list(record.get("weak_resist") or []),
+            str(record.get("preamble") or ""),
+            str(record.get("party_size") or ""),
+            str(record.get("rank") or ""),
+            str(record.get("drops") or ""),
+            int(record.get("boss_id") or 0),
+            str(record.get("boss_name") or ""),
+            dict(record.get("info") or {}),
+        )
+        await conn.execute("DELETE FROM gbf_boss_action WHERE boss_key = $1", boss_key)
+        if actions:
+            await conn.executemany(
+                _INSERT_BOSS_ACTION,
+                [
+                    (
+                        boss_key,
+                        int(action.get("sort") or 0),
+                        str(action.get("phase") or ""),
+                        str(action.get("trigger") or ""),
+                        str(action.get("name_chs") or ""),
+                        str(action.get("name_jp") or ""),
+                        str(action.get("body") or ""),
+                    )
+                    for action in actions
+                ],
+            )
+    return len(actions)
+
+
+_UPSERT_JOB = """
+INSERT INTO gbf_job (
+    job_key, name, jp_cost, desc_chs, base_da, base_ta,
+    weapon_id, mastery, level_total, support, info, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, now())
+ON CONFLICT (job_key) DO UPDATE SET
+    name = EXCLUDED.name, jp_cost = EXCLUDED.jp_cost,
+    desc_chs = EXCLUDED.desc_chs, base_da = EXCLUDED.base_da,
+    base_ta = EXCLUDED.base_ta, weapon_id = EXCLUDED.weapon_id,
+    mastery = EXCLUDED.mastery, level_total = EXCLUDED.level_total,
+    support = EXCLUDED.support, info = EXCLUDED.info, updated_at = now()
+"""
+
+_INSERT_JOB_SKILL = """
+INSERT INTO gbf_job_skill (
+    job_key, kind, sort, name_chs, name_jp, icon, cd, description, learn, category
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+"""
+
+
+async def save_job(pool: asyncpg.Pool, job_key: str, record: dict[str, Any]) -> int:
+    """保存一个职业页；技能整体替换。返回技能数。"""
+    skills = record.get("skills") or []
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            _UPSERT_JOB,
+            job_key,
+            job_key,
+            str(record.get("jp_cost") or ""),
+            str(record.get("desc_chs") or ""),
+            str(record.get("base_da") or ""),
+            str(record.get("base_ta") or ""),
+            str(record.get("weapon_id") or ""),
+            str(record.get("mastery") or ""),
+            str(record.get("level_total") or ""),
+            str(record.get("support") or ""),
+            dict(record.get("info") or {}),
+        )
+        await conn.execute("DELETE FROM gbf_job_skill WHERE job_key = $1", job_key)
+        if skills:
+            await conn.executemany(
+                _INSERT_JOB_SKILL,
+                [
+                    (
+                        job_key,
+                        str(skill.get("kind") or "normal"),
+                        int(skill.get("sort") or 0),
+                        str(skill.get("name_chs") or skill.get("name") or ""),
+                        str(skill.get("name") or ""),
+                        str(skill.get("icon") or ""),
+                        str(skill.get("cd") or ""),
+                        str(skill.get("desc") or ""),
+                        str(skill.get("learn") or ""),
+                        str(skill.get("category") or ""),
+                    )
+                    for skill in skills
+                ],
+            )
+    return len(skills)
 
 
 async def ensure_schema(pool: asyncpg.Pool) -> list[str]:
     """应用包内迁移（幂等）。返回本次新应用的版本号。"""
     return await migrate(pool)
+
+
+_REPROFILE_UPDATE = """
+UPDATE gbf_character
+SET roles = $2, tags = $3, tag_counts = $4, updated_at = now()
+WHERE character_id = $1
+"""
+
+
+async def reprofile_characters(pool: asyncpg.Pool) -> int:
+    """按最新画像规则重算 roles/tags/tag_counts（不重新抓取）。
+
+    连接池需要与 CLI / bot 一致，把 jsonb 编码交给 codec。
+    """
+    from huijiwiki.games.gbf_profile import build_profile
+
+    rows = await pool.fetch(
+        """
+        SELECT c.character_id, a.kind, a.name_chs, a.name_jp, a.description
+        FROM gbf_character c
+        LEFT JOIN gbf_ability a ON a.character_id = c.character_id
+        ORDER BY c.character_id, a.kind, a.sort
+        """
+    )
+    grouped: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    for row in rows:
+        abilities = grouped.setdefault(int(row["character_id"]), {})
+        if row["kind"] is None:
+            continue
+        abilities.setdefault(str(row["kind"]), []).append(
+            {
+                "name_chs": row["name_chs"] or "",
+                "name_jp": row["name_jp"] or "",
+                "desc": row["description"] or "",
+            }
+        )
+    async with pool.acquire() as conn, conn.transaction():
+        for character_id, abilities in grouped.items():
+            profile = build_profile(abilities)
+            await conn.execute(
+                _REPROFILE_UPDATE,
+                character_id,
+                profile["roles"],
+                profile["tags"],
+                profile["tag_counts"],
+            )
+    return len(grouped)
 
 
 def load_records(records_path: Path) -> list[dict[str, Any]]:
@@ -137,6 +314,9 @@ def _character_row(record: dict[str, Any]) -> tuple[Any, ...]:
         str(record.get("release_date") or ""),
         str(record.get("page") or ""),
         int(record.get("ability_revid") or 0),
+        list(record.get("roles") or []),
+        list(record.get("tags") or []),
+        dict(record.get("tag_counts") or {}),
     )
 
 
@@ -319,8 +499,7 @@ async def load_catalog(
             )
             if carries_abilities:
                 await conn.execute(
-                    "DELETE FROM gbf_ability "
-                    "WHERE character_id = ANY($1::bigint[])",
+                    "DELETE FROM gbf_ability WHERE character_id = ANY($1::bigint[])",
                     ids,
                 )
         else:
@@ -408,8 +587,9 @@ def _has_id(record: dict[str, Any]) -> bool:
 
 _INSERT_NEWS_ITEM = """
 INSERT INTO gbf_news_item
-    (news_date, section, section_sort, sort, kind, item_id, count, label)
-VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8)
+    (news_date, section, section_sort, sort, kind, item_id, count,
+     label, name_hint, variant)
+VALUES ($1::date, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 """
 
 _UPSERT_NEWS_PAGE = """
@@ -441,6 +621,8 @@ async def save_news_day(pool: asyncpg.Pool, day: NewsDay) -> int:
                     item.item_id,
                     item.count,
                     item.label,
+                    item.name_hint,
+                    item.variant,
                 )
             )
     async with pool.acquire() as conn, conn.transaction():

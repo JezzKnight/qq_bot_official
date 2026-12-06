@@ -19,8 +19,11 @@ class TableError(ValueError):
     """表格内容不是预期的 .tabx JSON。"""
 
 
-def parse_tabx(payload: bytes) -> list[dict[str, str]]:
-    """解析 ``Data:xxx.tabx`` 的 raw JSON，返回已清洗的行记录。"""
+def parse_tabx(payload: bytes, *, numeric_id: bool = True) -> list[dict[str, str]]:
+    """解析 ``Data:xxx.tabx`` 的 raw JSON，返回已清洗的行记录。
+
+    ``numeric_id=False`` 用于 id 不是纯数字的表（如职业表的 ``100001_sw``）。
+    """
     try:
         doc = json.loads(payload)
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -40,7 +43,7 @@ def parse_tabx(payload: bytes) -> list[dict[str, str]]:
         mapped = _row_to_dict(row, fields)
         if mapped is None:
             continue
-        if not clean_cell(mapped.get("id", "")).isdigit():
+        if numeric_id and not clean_cell(mapped.get("id", "")).isdigit():
             continue
         parsed.append({key: clean_cell(value) for key, value in mapped.items()})
     return parsed

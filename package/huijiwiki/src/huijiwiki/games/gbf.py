@@ -292,6 +292,16 @@ def build_summons(rows: list[dict[str, str]]) -> list[Summon]:
     return summons
 
 
+SSR_VALUES = frozenset({"SSR", "4"})
+
+
+def _ssr_only(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    """只保留 SSR：角色/召唤石是 ``SSR``，武器是数字稀有度 4。"""
+    return [
+        record for record in records if str(record.get("rarity") or "") in SSR_VALUES
+    ]
+
+
 def parse_page(key: str, payload: bytes) -> list[dict[str, object]]:
     """解析 GBF 数据表；未知表直接报错，避免静默写出空数据。"""
     if key not in GBF.catalogs:
@@ -299,10 +309,10 @@ def parse_page(key: str, payload: bytes) -> list[dict[str, object]]:
         raise TableError(msg)
     rows = parse_tabx(payload)
     if key == "characters":
-        return [character.to_dict() for character in build_characters(rows)]
+        return _ssr_only([character.to_dict() for character in build_characters(rows)])
     if key == "weapons":
-        return [weapon.to_dict() for weapon in build_weapons(rows)]
-    return [summon.to_dict() for summon in build_summons(rows)]
+        return _ssr_only([weapon.to_dict() for weapon in build_weapons(rows)])
+    return _ssr_only([summon.to_dict() for summon in build_summons(rows)])
 
 
 def parse_ability_page(html: str) -> dict[str, list[dict[str, object]]]:

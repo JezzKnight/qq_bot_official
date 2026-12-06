@@ -28,6 +28,8 @@ class ImageProgress:
 
     last: str | None = None
     complete: bool = False
+    #: 下载失败过的图：本地文件名 → 远程 URL，下一轮优先重试
+    failed: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -62,7 +64,12 @@ class State:
         }
         images = {
             str(key): ImageProgress(
-                last=value.get("last"), complete=bool(value.get("complete", False))
+                last=value.get("last"),
+                complete=bool(value.get("complete", False)),
+                failed={
+                    str(name): str(url)
+                    for name, url in (value.get("failed") or {}).items()
+                },
             )
             for key, value in (doc.get("images") or {}).items()
             if isinstance(value, dict)
@@ -98,7 +105,11 @@ class State:
                 for key, value in self.pages.items()
             },
             "images": {
-                key: {"last": value.last, "complete": value.complete}
+                key: {
+                    "last": value.last,
+                    "complete": value.complete,
+                    "failed": value.failed,
+                }
                 for key, value in self.images.items()
             },
             "abilities_cursor": self.abilities_cursor,

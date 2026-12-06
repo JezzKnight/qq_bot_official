@@ -83,15 +83,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     news_parser = sub.add_parser("news", help="抓取更新记录（最近几天或指定日期）")
     news_parser.add_argument("--date", default=None, help="只抓某一天，格式 YYYY-MM-DD")
-    news_parser.add_argument(
-        "--days", type=int, default=3, help="抓最近几天（默认 3）"
-    )
+    news_parser.add_argument("--days", type=int, default=3, help="抓最近几天（默认 3）")
     news_parser.add_argument("--force", action="store_true", help="已入库的日期也重抓")
     news_parser.add_argument(
         "--database-url",
         default=None,
         help="PostgreSQL 连接串，默认读环境变量 DATABASE_URL",
     )
+
+    boss_parser = sub.add_parser("boss", help="抓取 Boss 机制页并入库")
+    boss_parser.add_argument(
+        "--name", action="append", default=None, help="Boss 名，可重复"
+    )
+    boss_parser.add_argument("--all", action="store_true", help="枚举 Boss/ 全部页面")
+    boss_parser.add_argument("--limit", type=int, default=20, help="--all 时最多抓几个")
+    boss_parser.add_argument("--refresh", action="store_true", help="已入库的也重抓")
+    _add_db_flags(boss_parser)
+
+    jobs_parser = sub.add_parser("jobs", help="抓取主角职业页并入库")
+    jobs_parser.add_argument("--limit", type=int, default=60, help="最多抓几个职业")
+    jobs_parser.add_argument("--refresh", action="store_true", help="已入库的也重抓")
+    _add_db_flags(jobs_parser)
+
+    reprofile_parser = sub.add_parser(
+        "reprofile", help="按最新画像规则重算角色 roles/tags（不访问 wiki）"
+    )
+    _add_db_flags(reprofile_parser)
 
     sub.add_parser("status", help="查看本地游标、版本与缩略图数量")
     verify_parser = sub.add_parser("verify", help="校验版本完整性与缩略图缺口")
@@ -213,6 +230,202 @@ def _current(layout: BuildLayout) -> str:
     return "未切换"
 
 
+def _add_db_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串，默认读环境变量 DATABASE_URL",
+    )
+    parser.add_argument("--ensure-schema", action="store_true", help="先幂等建表")
+
+
+async def _open_pool(args: argparse.Namespace):
+    import asyncpg
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL", "")
+    if not dsn:
+        print(
+            "缺少数据库连接串：传 --database-url 或设置 DATABASE_URL",
+            file=sys.stderr,
+        )
+        return None
+
+    async def init(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+
+    return await asyncpg.create_pool(dsn, min_size=1, max_size=3, init=init)
+
+
+def _boss_title(page_title: str) -> str:
+    """Boss 页面标题去掉命名空间前缀，展示用。"""
+    return page_title.removeprefix("Boss/")
+
+
+async def _run_boss(args: argparse.Namespace, client: WikiClient) -> int:
+    """抓 Boss 机制页：BOSS信息 + 特动表。"""
+    from huijiwiki.db import ensure_schema, save_boss
+    from huijiwiki.feeds.boss import parse_boss_page
+
+    pool = await _open_pool(args)
+    if pool is None:
+        return 2
+    saved = total = 0
+    try:
+        if args.ensure_schema:
+            await ensure_schema(pool)
+        titles = [f"Boss/{name}" for name in (args.name or [])]
+        if args.all:
+            page = await client.get_json(
+                {
+                    "action": "query",
+                    "format": "json",
+                    "formatversion": "2",
+                    "list": "allpages",
+                    "apprefix": "Boss/",
+                    "apnamespace": "0",
+                    "aplimit": str(min(args.limit, 500)),
+                }
+            )
+            titles = [item["title"] for item in page["query"]["allpages"]]
+        if not args.refresh and titles:
+            async with pool.acquire() as conn:
+                existing = {
+                    row["boss_key"]
+                    for row in await conn.fetch(
+                        "SELECT boss_key FROM gbf_boss WHERE boss_key = ANY($1)",
+                        titles,
+                    )
+                }
+            titles = [title for title in titles if title not in existing]
+        for title in titles:
+            page = await client.get_json(
+                {
+                    "action": "query",
+                    "format": "json",
+                    "formatversion": "2",
+                    "prop": "revisions",
+                    "rvslots": "main",
+                    "rvprop": "content",
+                    "redirects": "1",
+                    "titles": title,
+                }
+            )
+            pages = page["query"]["pages"]
+            if not pages or "revisions" not in pages[0]:
+                print(f"{title}：页面不存在")
+                continue
+            text = pages[0]["revisions"][0]["slots"]["main"]["content"]
+            record = parse_boss_page(text)
+            count = await save_boss(pool, title, _boss_title(title), record)
+            saved += 1
+            total += count
+            hp = record["hp"] or "-"
+            print(f"{title}：特动 {count} 条（{record['element']} / HP {hp}）")
+    finally:
+        await pool.close()
+    print(f"入库 {saved} 个 Boss、{total} 条特动")
+    return 0
+
+
+async def _run_jobs(args: argparse.Namespace, client: WikiClient) -> int:
+    """抓主角职业页：职业信息 + 主角技能。"""
+    from huijiwiki.db import ensure_schema, save_job
+    from huijiwiki.feeds.job import parse_job_page
+    from huijiwiki.tabx import parse_tabx
+
+    pool = await _open_pool(args)
+    if pool is None:
+        return 2
+    saved = total = 0
+    try:
+        if args.ensure_schema:
+            await ensure_schema(pool)
+        table = await client.get_json(
+            {
+                "action": "query",
+                "format": "json",
+                "formatversion": "2",
+                "prop": "revisions",
+                "rvslots": "main",
+                "rvprop": "content",
+                "titles": "Data:职业列表.tabx",
+            }
+        )
+        body = table["query"]["pages"][0]["revisions"][0]["slots"]["main"]["content"]
+        names = [
+            str(row.get("job_name") or "").strip()
+            for row in parse_tabx(body.encode(), numeric_id=False)
+            if row.get("job_name")
+        ]
+        titles = names[: args.limit]
+        if not args.refresh and titles:
+            async with pool.acquire() as conn:
+                existing = {
+                    row["job_key"]
+                    for row in await conn.fetch(
+                        "SELECT job_key FROM gbf_job WHERE job_key = ANY($1)", titles
+                    )
+                }
+            titles = [title for title in titles if title not in existing]
+        for title in titles:
+            page = await client.get_json(
+                {
+                    "action": "query",
+                    "format": "json",
+                    "formatversion": "2",
+                    "prop": "revisions",
+                    "rvslots": "main",
+                    "rvprop": "content",
+                    "titles": title,
+                }
+            )
+            pages = page["query"]["pages"]
+            if not pages or "revisions" not in pages[0]:
+                print(f"{title}：页面不存在")
+                continue
+            text = pages[0]["revisions"][0]["slots"]["main"]["content"]
+            record = parse_job_page(text)
+            count = await save_job(pool, title, record)
+            saved += 1
+            total += count
+            print(f"{title}：技能 {count} 条")
+    finally:
+        await pool.close()
+    print(f"入库 {saved} 个职业、{total} 条技能")
+    return 0
+
+
+async def _run_reprofile(args: argparse.Namespace) -> int:
+    """按最新规则重算画像；只读 gbf_ability，不访问 wiki。"""
+    import asyncpg
+
+    from huijiwiki.db import ensure_schema, reprofile_characters
+
+    dsn = args.database_url or os.environ.get("DATABASE_URL", "")
+    if not dsn:
+        print(
+            "缺少数据库连接串：传 --database-url 或设置 DATABASE_URL",
+            file=sys.stderr,
+        )
+        return 2
+
+    async def init(conn: asyncpg.Connection) -> None:
+        await conn.set_type_codec(
+            "jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4, init=init)
+    try:
+        await ensure_schema(pool)
+        count = await reprofile_characters(pool)
+    finally:
+        await pool.close()
+    print(f"已重算 {count} 个角色的画像")
+    return 0
+
+
 async def _run_load(args: argparse.Namespace, layout: BuildLayout) -> int:
     """把产物灌进 PostgreSQL；asyncpg 缺席时给出可操作的提示。"""
     import asyncpg
@@ -285,9 +498,11 @@ async def _run_news(args: argparse.Namespace, spec: GameSpec) -> int:
 async def _dispatch_offline(
     args: argparse.Namespace, spec: GameSpec, layout: BuildLayout
 ) -> int | None:
-    """不需要访问 wiki 的命令（load/sync/news）先在这里处理。"""
+    """不需要访问 wiki 的命令（load/sync/news/reprofile）先在这里处理。"""
     if args.command == "load":
         return await _run_load(args, layout)
+    if args.command == "reprofile":
+        return await _run_reprofile(args)
     if args.command == "news":
         return await _run_news(args, spec)
     if args.command != "sync":
@@ -330,6 +545,10 @@ async def _run(args: argparse.Namespace, spec: GameSpec, layout: BuildLayout) ->
         elif args.command == "promote":
             promote(layout, args.version)
             print(f"current -> {args.version}")
+        elif args.command == "boss":
+            return await _run_boss(args, client)
+        elif args.command == "jobs":
+            return await _run_jobs(args, client)
         elif args.command == "status":
             _print_status(layout, spec)
             if latest_version(layout) is None:
