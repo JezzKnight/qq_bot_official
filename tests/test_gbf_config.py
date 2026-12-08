@@ -100,3 +100,33 @@ def test_unknown_storage_backend_rejected(tmp_path: Path) -> None:
     path.write_text("storage:\n  backend: ftp\n", encoding="utf-8")
     with pytest.raises(gbf_config.GbfConfigError, match=r"storage\.backend"):
         gbf_config.load_gbf_config(path)
+
+
+def test_agent_defaults_when_missing(tmp_path: Path) -> None:
+    cfg = load_gbf_config(tmp_path / "nope.yaml")
+    assert cfg.agent_enabled is True
+    assert cfg.agent_model == ""
+    assert cfg.agent_max_rounds == 8
+
+
+def test_agent_yaml_and_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _write(
+        tmp_path / "gbf.yaml",
+        "agent:\n  enabled: false\n  model: ocg-glm-5.3-flash\n  max_rounds: 3\n",
+    )
+    monkeypatch.setenv("GBF_AGENT_ENABLED", "true")
+    monkeypatch.setenv("GBF_AGENT_MODEL", "oc-deepseek-v41-flash")
+    monkeypatch.setenv("GBF_AGENT_MAX_ROUNDS", "5")
+
+    cfg = load_gbf_config(path)
+    assert cfg.agent_enabled is True
+    assert cfg.agent_model == "oc-deepseek-v41-flash"
+    assert cfg.agent_max_rounds == 5
+
+
+def test_agent_bad_max_rounds_rejected(tmp_path: Path) -> None:
+    path = _write(tmp_path / "gbf.yaml", "agent:\n  max_rounds: 0\n")
+    with pytest.raises(gbf_config.GbfConfigError, match=r"agent\.max_rounds"):
+        load_gbf_config(path)

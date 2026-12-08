@@ -93,9 +93,7 @@ class WikiClient:
 
             # 不读环境代理：构建机上的代理一断，整轮抓取都会跟着崩；站点直连即可。
             try:
-                self._session = Session(
-                    impersonate=self._impersonate, trust_env=False
-                )
+                self._session = Session(impersonate=self._impersonate, trust_env=False)
             except TypeError:  # 旧版 curl_cffi 没有 trust_env 参数
                 self._session = Session(impersonate=self._impersonate)
         return self._session
@@ -163,6 +161,28 @@ class WikiClient:
             last_modified=response.headers.get("Last-Modified"),
             etag=response.headers.get("ETag"),
         )
+
+    async def get_page_content(self, page: str) -> str:
+        """用 api.php 取页面正文（``action=raw`` 偶发返回空 body 时的兜底）。"""
+        query = {
+            "action": "query",
+            "format": "json",
+            "formatversion": "2",
+            "prop": "revisions",
+            "rvslots": "main",
+            "rvprop": "content",
+            "titles": page,
+        }
+        doc = await self.get_json(query)
+        pages = doc.get("query", {}).get("pages") or []
+        if not pages:
+            msg = f"{page} 不存在"
+            raise WikiError(msg)
+        revisions = pages[0].get("revisions") or []
+        if not revisions:
+            msg = f"{page} 没有正文"
+            raise WikiError(msg)
+        return str(revisions[0]["slots"]["main"]["content"])
 
     async def parse_page(self, page: str) -> ParsedPage:
         """取服务端渲染后的 HTML（中文描述、图标、CD 都已渲染好）。"""

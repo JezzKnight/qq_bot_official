@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from typing import Any
 
 import httpx
@@ -24,6 +25,8 @@ class OpenaiCompatClient:
         self.base_url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
         self.default_model = default_model
+        # OpenCode Go 要求每次请求带稳定的会话 ID；调用方没传时用客户端级 ID 兜底
+        self._session_id = uuid.uuid4().hex
         # 在init中创建对象复用连接池
         # trust_env=False：不读取系统环境代理（如 ZodAccess 等本地代理软件注入的 HTTP_PROXY）。
         # 若不关掉，发往本机 llama.cpp（127.0.0.1）的请求会被代理劫持，导致连接被重置 / 返回空响应。
@@ -38,12 +41,16 @@ class OpenaiCompatClient:
         messages: list[ChatMessage],
         model: str | None = None,
         tools=None,
+        session_id: str | None = None,
         **kwargs,
     ) -> ChatResponse:
         """
         封装httpx通过post直接向模型供应商发请求，返回解析后的内容
         """
         headers = {"Authorization": f"Bearer {self.api_key}"}
+        if "opencode.ai/inference/go" in self.base_url:
+            headers["x-opencode-session"] = session_id or self._session_id
+            headers["User-Agent"] = "qq-bot/1.0"
         # API接口不接受null值，直接get获取没填就会得到null
         payload: dict[str, Any] = {
             "model": model or self.default_model,

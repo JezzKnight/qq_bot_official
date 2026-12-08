@@ -69,6 +69,7 @@ def test_gbf_parse_page_builds_characters() -> None:
                 {"name": "element"},
                 {"name": "cv"},
                 {"name": "max_hp"},
+                {"name": "rarity"},
             ]
         },
         "data": [
@@ -91,8 +92,9 @@ def test_gbf_parse_page_builds_characters() -> None:
                 2,
                 "井上喜久子",
                 "1,200",
+                "SSR",
             ],
-            ["string"] * 8,
+            ["string"] * 9,
         ],
     }
     rows = parse_page("characters", json.dumps(doc).encode())
@@ -226,7 +228,7 @@ def test_gbf_parse_summon_row() -> None:
                 "name_chs": "柔风兔",
                 "name_jp": "柔風のウサギ",
                 "element": "2",
-                "rarity": "SR",
+                "rarity": "SSR",
                 "skill_name_cn": "风之守护",
                 "cv": "内田真礼",
                 "max_atk": "700",
@@ -267,3 +269,14 @@ def test_migrate_legacy_thumbs_moves_flat_files(tmp_path: Path) -> None:
     assert (layout.thumbs_dir_for("characters") / "3040007000_01.jpg").is_file()
     assert (layout.thumbs_dir_for("weapons") / "1040622500.jpg").is_file()
     assert (layout.thumbs_dir_for("summons") / "2010001000.jpg").is_file()
+
+
+def test_parse_page_drops_non_ssr() -> None:
+    payload = _tabx(
+        [
+            {"id": "1040622500", "name_chs": "禁圣之魔腕", "rarity": "SSR"},
+            {"id": "1040001000", "name_chs": "旧武器", "rarity": "SR"},
+        ]
+    )
+    rows = parse_page("weapons", payload)
+    assert [row["id"] for row in rows] == [1040622500]

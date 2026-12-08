@@ -20,6 +20,9 @@ ENV_CONFIG_PATH = "GBF_CONFIG"
 ENV_ENABLED = "GBF_REFRESH_ENABLED"
 ENV_INTERVAL_HOURS = "GBF_REFRESH_INTERVAL_HOURS"
 ENV_DATA_DIR = "GBF_DATA_DIR"
+ENV_AGENT_ENABLED = "GBF_AGENT_ENABLED"
+ENV_AGENT_MODEL = "GBF_AGENT_MODEL"
+ENV_AGENT_MAX_ROUNDS = "GBF_AGENT_MAX_ROUNDS"
 
 _DEFAULT_INTERVAL_HOURS = 6.0
 _DEFAULT_DATA_DIR = "data/gbf"
@@ -45,6 +48,10 @@ class GbfConfig:
     news_interval_minutes: float = 10.0
     news_lookback: int = 2
     news_card: bool = True
+    #: GBF 子代理：开关、模型覆盖（留空=默认模型）、最大工具轮数
+    agent_enabled: bool = True
+    agent_model: str = ""
+    agent_max_rounds: int = 8
     #: 图片资产放哪：local=只在本地 thumbs/，s3=同时传到对象存储
     storage_backend: str = "local"
     s3_endpoint: str = ""
@@ -156,6 +163,7 @@ def load_gbf_config(path: str | Path | None = None) -> GbfConfig:
 
     storage = _parse_storage(data)
     news = _parse_news(data)
+    agent = _parse_agent(data)
     return GbfConfig(
         enabled=enabled,
         interval_hours=interval,
@@ -164,6 +172,9 @@ def load_gbf_config(path: str | Path | None = None) -> GbfConfig:
         news_interval_minutes=news.interval_minutes,
         news_lookback=news.lookback,
         news_card=news.card,
+        agent_enabled=agent.enabled,
+        agent_model=agent.model,
+        agent_max_rounds=agent.max_rounds,
         storage_backend=storage.backend,
         s3_endpoint=storage.endpoint,
         s3_bucket=storage.bucket,
@@ -236,6 +247,53 @@ def _parse_news_card(section: dict[str, Any], default: _News) -> bool:
     if raw_card in {"0", "false", "no", "off"}:
         return False
     return card
+
+
+@dataclass(frozen=True, slots=True)
+class _Agent:
+    enabled: bool = True
+    model: str = ""
+    max_rounds: int = 8
+
+
+def _parse_agent(data: dict[str, Any]) -> _Agent:
+    """解析 agent 段；环境变量 ``GBF_AGENT_*`` 可覆盖。"""
+    default = _Agent()
+    section = data.get("agent") or {}
+    if not isinstance(section, dict):
+        msg = "config/gbf.yaml 的 agent 必须是映射（mapping）"
+        raise GbfConfigError(msg)
+
+    enabled = _as_bool(section.get("enabled"), "agent.enabled", default=default.enabled)
+    raw_enabled = os.getenv(ENV_AGENT_ENABLED, "").strip().lower()
+    if raw_enabled in _TRUE:
+        enabled = True
+    elif raw_enabled in _FALSE:
+        enabled = False
+
+    model = str(section.get("model") or "").strip()
+    env_model = os.getenv(ENV_AGENT_MODEL, "").strip()
+    if env_model:
+        model = env_model
+
+    raw_rounds = section.get("max_rounds", default.max_rounds)
+    try:
+        max_rounds = int(raw_rounds)
+    except (TypeError, ValueError) as exc:
+        msg = f"config/gbf.yaml 的 agent.max_rounds 必须是整数: {raw_rounds!r}"
+        raise GbfConfigError(msg) from exc
+    env_rounds = os.getenv(ENV_AGENT_MAX_ROUNDS, "").strip()
+    if env_rounds:
+        try:
+            max_rounds = int(env_rounds)
+        except ValueError as exc:
+            msg = f"{ENV_AGENT_MAX_ROUNDS} 必须是整数: {env_rounds!r}"
+            raise GbfConfigError(msg) from exc
+    if max_rounds <= 0:
+        msg = f"config/gbf.yaml 的 agent.max_rounds 必须大于 0: {max_rounds}"
+        raise GbfConfigError(msg)
+
+    return _Agent(enabled=enabled, model=model, max_rounds=max_rounds)
 
 
 @dataclass(frozen=True, slots=True)

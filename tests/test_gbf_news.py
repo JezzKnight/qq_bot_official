@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from qq_bot.gbf.news import describe, normalize_date, thumb_targets
+from qq_bot.gbf.news import describe, item_thumb_target, normalize_date, thumb_targets
 
 
 def test_normalize_date_variants() -> None:
@@ -89,9 +89,12 @@ def test_describe_lists_facts() -> None:
 
 def test_thumb_targets_characters_first() -> None:
     targets = thumb_targets(DAY)
-    assert targets[:2] == [("character", 3040687000), ("weapon", 1040622800)]
+    assert targets[:2] == [
+        {"kind": "character", "id": 3040687000, "variant": 1},
+        {"kind": "weapon", "id": 1040622800, "variant": None},
+    ]
     # 未解析出名字的条目不配图
-    assert ("character", 3040688000) not in targets
+    assert all(target["id"] != 3040688000 for target in targets)
 
 
 def test_thumb_targets_limit() -> None:
@@ -107,3 +110,29 @@ def test_describe_empty_sections() -> None:
 @pytest.mark.parametrize("raw", ["2026-13-01", "abc"])
 def test_normalize_date_invalid(raw: str) -> None:
     assert normalize_date(raw) is None
+
+
+def test_portrait_uses_81_variant() -> None:
+    item = {"kind": "portrait", "id": 3040196000, "variant": "81", "resolved": True}
+    assert item_thumb_target(item) == {
+        "kind": "character",
+        "id": 3040196000,
+        "variant": 81,
+    }
+
+
+def test_uncap_picks_table_by_id_prefix() -> None:
+    character = {"kind": "uncap", "id": 3040687000, "resolved": True}
+    weapon = {"kind": "uncap", "id": 1040910000, "resolved": True}
+    assert item_thumb_target(character)["kind"] == "character"
+    assert item_thumb_target(weapon) == {
+        "kind": "weapon",
+        "id": 1040910000,
+        "variant": None,
+    }
+
+
+def test_text_kinds_have_no_thumb() -> None:
+    for kind in ("job", "quest", "raid", "text", "skin"):
+        item = {"kind": kind, "id": None, "resolved": True}
+        assert item_thumb_target(item) is None

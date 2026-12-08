@@ -17,6 +17,7 @@ _CONFIG = _REPO_ROOT / "config" / "model.yaml"
 _PREFIXES = {
     "sf-": ("https://api.siliconflow.cn/v1", "SILICONFLOW_API_KEY"),
     "oc-": ("https://opencode.ai/inference/openai/v1", "OPENCODE_API_KEY"),
+    "ocg-": ("https://opencode.ai/inference/go/v1", "OPENCODE_API_KEY"),
 }
 
 

@@ -45,6 +45,7 @@ from qq_bot.services.dynamic_injection import (
     build_memory_injection,
     build_private_injection,
 )
+from qq_bot.services.gbf_config import get_gbf_config
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
 from qq_bot.services.session_store import get_session_model
@@ -78,6 +79,20 @@ def _compression_scheduler(incoming: Incoming):
 MAX_TOOL_ROUNDS = 5
 TOOL_TRACE_CHARS = 800
 FALLBACK_TEXT = "AI暂时无法响应，请稍后重试"
+
+
+def gbf_tool_names() -> list[str]:
+    """GBF 工具入口：子代理开启时只暴露 gbf_agent，关闭时回退直接工具。"""
+    if get_gbf_config().agent_enabled:
+        return ["gbf_agent"]
+    return [
+        "gbf_lookup",
+        "gbf_candidates",
+        "gbf_boss",
+        "gbf_search",
+        "gbf_news",
+        "search",
+    ]
 
 
 async def _download_images(incoming: Incoming) -> list[Any]:
@@ -367,8 +382,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         "recall_memory",
         "query_chat_history",
         "set_my_name",
-        "gbf_lookup",
     ]
+    # GBF 交给子代理；子代理关闭时 gbf_tool_names 自动回退到直接工具。
+    tool_names.extend(gbf_tool_names())
     if video_refs:
         tool_names.append("watch_video")
     # 没有表情目录（如 QQ 模式未同步）或平台不能发图时不暴露相关工具
@@ -391,6 +407,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             temperature=model_params.temperature,
             max_tokens=model_params.max_tokens,
             tools=get_tools_schema(*tool_names),
+            session_id=session_id,
         )
         await token_usage.record(
             response.prompt_tokens,

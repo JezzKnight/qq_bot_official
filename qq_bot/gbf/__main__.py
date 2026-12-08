@@ -2,6 +2,7 @@
 
 用法：
     python -m qq_bot.gbf find 莉莉
+    python -m qq_bot.gbf candidates --element 水 --roles 治疗
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import TYPE_CHECKING
 import asyncpg
 import dotenv
 
-from qq_bot.gbf.query import find_character, find_item
+from qq_bot.gbf.query import find_candidates, find_character, find_item
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -59,6 +60,29 @@ async def _run_find(args: Namespace) -> int:
     return 0
 
 
+async def _run_candidates(args: Namespace) -> int:
+    pool = await _open_pool()
+    try:
+        rows = await find_candidates(
+            pool,
+            element=args.element,
+            roles=args.roles,
+            tags=args.tags,
+            limit=args.limit,
+        )
+    finally:
+        await pool.close()
+    if not rows:
+        print("没有找到")  # noqa: T201 - CLI 输出
+        return 0
+    for row in rows:
+        roles = "/".join(row.get("roles") or [])
+        print(  # noqa: T201 - CLI 输出
+            f"{row['character_id']} {row['name']} {row['element']} {roles}"
+        )
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="qq_bot.gbf", description=__doc__)
     parser.add_argument("--verbose", action="store_true")
@@ -70,6 +94,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     find_parser.add_argument("--limit", type=int, default=5)
     find_parser.set_defaults(func=_run_find)
+    cand_parser = sub.add_parser("candidates", help="按属性/定位/标签筛 SSR 角色")
+    cand_parser.add_argument("--element", choices=list("火水土风光暗"))
+    cand_parser.add_argument(
+        "--roles", nargs="*", choices=["治疗", "坦克", "输出", "辅助", "弱体"]
+    )
+    cand_parser.add_argument("--tags", nargs="*")
+    cand_parser.add_argument("--limit", type=int, default=12)
+    cand_parser.set_defaults(func=_run_candidates)
     return parser
 
 

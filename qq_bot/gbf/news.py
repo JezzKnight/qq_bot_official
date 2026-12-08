@@ -44,6 +44,18 @@ def normalize_date(text: str) -> str | None:
     return parsed.isoformat()
 
 
+_KIND_LABELS = {
+    "portrait": "立绘",
+    "form": "形态",
+    "uncap": "上限解放",
+    "balance": "平衡性调整",
+    "skin": "皮肤",
+    "job": "职业",
+    "quest": "任务",
+    "raid": "副本",
+}
+
+
 def _label(mapping: dict[str, str], value: Any) -> str:
     text = str(value or "").strip()
     return mapping.get(text, text)
@@ -53,18 +65,16 @@ _RESOLVE_SQL = """
 SELECT i.section, i.section_sort, i.sort, i.kind, i.item_id, i.count, i.label,
        c.name AS char_name, c.element AS char_element, c.rarity AS char_rarity,
        c.title_jp AS char_title,
+       i.name_hint, i.variant,
        w.name AS weapon_name, w.element AS weapon_element,
        w.rarity AS weapon_rarity, w.category AS weapon_category,
        w.kind AS weapon_kind,
        s.name AS summon_name, s.element AS summon_element,
        s.rarity AS summon_rarity
 FROM gbf_news_item i
-LEFT JOIN gbf_character c
-       ON i.kind = 'character' AND c.character_id = i.item_id
-LEFT JOIN gbf_weapon w
-       ON i.kind = 'weapon' AND w.weapon_id = i.item_id
-LEFT JOIN gbf_summon s
-       ON i.kind = 'summon' AND s.summon_id = i.item_id
+LEFT JOIN gbf_character c ON c.character_id = i.item_id
+LEFT JOIN gbf_weapon w ON w.weapon_id = i.item_id
+LEFT JOIN gbf_summon s ON s.summon_id = i.item_id
 WHERE i.news_date = $1
 ORDER BY i.section_sort, i.sort
 """
@@ -116,9 +126,21 @@ def _item_from_row(row: Any) -> dict[str, Any]:
         "id": row["item_id"],
         "count": row["count"],
         "label": row["label"],
+        "name_hint": row["name_hint"],
+        "variant": row["variant"],
         "resolved": False,
     }
-    if kind == "character" and row["char_name"]:
+    if kind == "skin":
+        # 皮肤不再入库，只能用页面上的名字提示（多数情况 wiki 也没写）。
+        hint = str(row["name_hint"] or "").strip()
+        if hint:
+            item.update(
+                {"resolved": True, "name": hint, "category": "", "character": ""}
+            )
+    elif (
+        kind in {"character", "portrait", "form", "uncap", "balance"}
+        and row["char_name"]
+    ):
         item.update(
             {
                 "resolved": True,
@@ -126,9 +148,10 @@ def _item_from_row(row: Any) -> dict[str, Any]:
                 "element": row["char_element"],
                 "rarity": row["char_rarity"],
                 "title": row["char_title"],
+                "tag": _KIND_LABELS.get(kind, ""),
             }
         )
-    elif kind == "weapon" and row["weapon_name"]:
+    elif kind in {"weapon", "uncap"} and row["weapon_name"]:
         item.update(
             {
                 "resolved": True,
@@ -137,6 +160,7 @@ def _item_from_row(row: Any) -> dict[str, Any]:
                 "rarity": _label(RARITIES, row["weapon_rarity"]),
                 "category": row["weapon_category"],
                 "weapon_kind": _label(WEAPON_KINDS, row["weapon_kind"]),
+                "tag": _KIND_LABELS.get(kind, ""),
             }
         )
     elif kind == "summon" and row["summon_name"]:
@@ -148,6 +172,12 @@ def _item_from_row(row: Any) -> dict[str, Any]:
                 "rarity": _label(RARITIES, row["summon_rarity"]),
             }
         )
+    elif kind in {"job", "quest"}:
+        item.update({"resolved": True, "name": row["label"], "tag": _KIND_LABELS[kind]})
+    elif kind == "raid":
+        item.update({"resolved": True, "name": f"副本 #{row['item_id']}"})
+    elif kind in {"text", "misc"}:
+        item.update({"resolved": True, "name": row["label"], "text": True})
     return item
 
 
@@ -205,40 +235,89 @@ def _section_count(items: list[dict[str, Any]]) -> str:
 
 
 def _item_line(item: dict[str, Any]) -> str:
-    if item["kind"] == "misc":
-        return f"{item.get('label') or '其他内容'} {item.get('count') or ''} 个".strip()
+    if item.get("text"):
+        return str(item.get("label") or item.get("name") or "")
     if not item.get("resolved"):
         return f"{_kind_name(item['kind'])}（id {item['id']}，资料同步中）"
+    head = "，".join(_head_parts(item))
+    extra = _extra_parts(item)
+    return head + (f"（{'，'.join(extra)}）" if extra else "")
+
+
+def _head_parts(item: dict[str, Any]) -> list[str]:
     parts = [str(item["name"])]
-    if item.get("element"):
-        parts.append(str(item["element"]))
-    if item.get("rarity"):
-        parts.append(str(item["rarity"]))
-    head = "，".join(parts)
-    extra: list[str] = []
-    if item["kind"] == "weapon":
+    if item.get("character"):
+        parts.append(f"（{item['character']}）")
+    parts.extend(filter(None, (item.get("element"), item.get("rarity"))))
+    return [str(part) for part in parts]
+
+
+def _extra_parts(item: dict[str, Any]) -> list[str]:
+    extra = [str(item["tag"])] if item.get("tag") else []
+    if item["kind"] in {"weapon", "uncap"}:
         if item.get("category"):
             extra.append(f"{item['category']}武器")
         if item.get("weapon_kind"):
             extra.append(str(item["weapon_kind"]))
     if item.get("title"):
         extra.append(f"称号「{item['title']}」")
-    return head + (f"（{'，'.join(extra)}）" if extra else "")
+    return extra
 
 
 def _kind_name(kind: str) -> str:
-    return {"character": "角色", "weapon": "武器", "summon": "召唤石"}.get(kind, kind)
+    return {
+        "character": "角色",
+        "weapon": "武器",
+        "summon": "召唤石",
+        "skin": "皮肤",
+        "portrait": "立绘",
+        "form": "形态",
+        "uncap": "上限解放",
+        "balance": "平衡性调整",
+        "job": "职业",
+        "raid": "副本",
+        "quest": "任务",
+        "text": "说明",
+        "misc": "其他",
+    }.get(kind, kind)
+
+
+def item_thumb_target(item: dict[str, Any]) -> dict[str, Any] | None:  # noqa: PLR0911 - 分派表
+    """条目 → 取哪张缩略图（kind/id/variant）；没有图的返回 None。"""
+    kind = item["kind"]
+    item_id = item.get("id")
+    if item_id is None or not item.get("resolved"):
+        return None
+    number = int(item_id)
+    if kind == "portrait":
+        # ``pos=81`` 才是「额外立绘」，其余（如形态的 ``_st2``）都按主立绘取图
+        variant = item.get("variant")
+        return {
+            "kind": "character",
+            "id": number,
+            "variant": int(variant) if variant == "81" else 1,
+        }
+    if kind in {"character", "form", "balance"}:
+        return {"kind": "character", "id": number, "variant": 1}
+    if kind == "uncap":
+        if str(number).startswith("3"):
+            return {"kind": "character", "id": number, "variant": 1}
+        return {"kind": "weapon", "id": number, "variant": None}
+    if kind in {"weapon", "summon"}:
+        return {"kind": kind, "id": number, "variant": None}
+    return None
 
 
 def thumb_targets(
     day: dict[str, Any], *, limit: int = MAX_IMAGES
-) -> list[tuple[str, int]]:
-    """该发哪些缩略图：角色与武器优先，最多 ``limit`` 张。"""
-    by_kind: dict[str, list[tuple[str, int]]] = {"character": [], "weapon": []}
+) -> list[dict[str, Any]]:
+    """该发哪些缩略图：角色优先，其次武器 / 召唤石，最多 ``limit`` 张。"""
+    order = {"character": 0, "weapon": 1, "summon": 2}
+    targets: list[dict[str, Any]] = []
     for section in day["sections"]:
         for item in section["items"]:
-            if item["kind"] not in by_kind or item["id"] is None:
-                continue
-            if item.get("resolved"):
-                by_kind[item["kind"]].append((item["kind"], int(item["id"])))
-    return (by_kind["character"] + by_kind["weapon"])[:limit]
+            target = item_thumb_target(item)
+            if target is not None:
+                targets.append(target)
+    targets.sort(key=lambda t: order.get(str(t["kind"]), 9))
+    return targets[:limit]

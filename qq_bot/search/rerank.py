@@ -10,7 +10,7 @@ import re
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -29,6 +29,7 @@ _BLANK_RE = re.compile(r"\n{3,}")
 _MAX_PER_DOMAIN = 2
 _MAX_CJK_RUN = 6
 _MIN_TAIL_CHARS = 200
+_MAX_SNIPPET_CHARS = 2400
 
 
 def clean_snippet(raw: str) -> str:
@@ -69,7 +70,14 @@ def normalize_url(url: str) -> str:
     parsed = urlparse(url.strip())
     netloc = parsed.netloc.lower()
     path = parsed.path.rstrip("/") or "/"
-    return urlunparse((parsed.scheme.lower(), netloc, path, "", "", ""))
+    # NGA 的帖子都挂在 read.php 下，靠 tid 区分；直接丢掉 query 会把所有帖子
+    # 当成同一条，导致一个域名只能留下第一篇。
+    query = ""
+    if netloc.endswith(("nga.cn", "ngabbs.com")):
+        tid = (parse_qs(parsed.query).get("tid") or [""])[0]
+        if tid:
+            query = f"tid={tid}"
+    return urlunparse((parsed.scheme.lower(), netloc, path, "", query, ""))
 
 
 def _domain(url: str) -> str:
@@ -116,14 +124,20 @@ def sort_by_recency(items: list[SearchItem]) -> list[SearchItem]:
     )
 
 
-def dedupe_and_rerank(  # noqa: C901 - 去重 + 打分 + 分轮域名配额，保持单函数便于解释
+def dedupe_and_rerank(  # noqa: C901, PLR0912 - 去重 + 打分 + 分轮域名配额，保持单函数便于解释
     items: list[SearchItem],
     query: str,
     *,
     limit: int,
 ) -> list[SearchItem]:
-    """URL/标题去重 + 词项覆盖打分 + 单域名上限，避免一个站点刷屏。"""
+    """URL/标题去重 + 相关性排序 + 单域名上限，避免一个站点刷屏。
+
+    搜索 API 自带 rerank 分数时以它为主；没有分数（测试/其他 provider）才退回
+    词项覆盖打分。
+    """
     query_terms = _terms(query)
+    provider_max = max((item.score for item in items), default=0.0)
+    use_provider_score = provider_max > 0
     seen_urls: set[str] = set()
     seen_titles: set[str] = set()
     scored: list[tuple[float, int, SearchItem]] = []
@@ -141,12 +155,17 @@ def dedupe_and_rerank(  # noqa: C901 - 去重 + 打分 + 分轮域名配额，�
         if title_key:
             seen_titles.add(title_key)
 
-        title_ratio = _overlap_ratio(query_terms, item.title)
-        content_ratio = _overlap_ratio(query_terms, item.content[:2000])
-        rank_score = 1.0 / (rank + 2)
-        score = 0.45 * title_ratio + 0.35 * content_ratio + 0.15 * rank_score
-        if item.published_date:
-            score += 0.05 + _recency_bonus(item.published_date)
+        if use_provider_score:
+            score = item.score / provider_max
+            if item.published_date:
+                score += _recency_bonus(item.published_date)
+        else:
+            title_ratio = _overlap_ratio(query_terms, item.title)
+            content_ratio = _overlap_ratio(query_terms, item.content[:2000])
+            rank_score = 1.0 / (rank + 2)
+            score = 0.45 * title_ratio + 0.35 * content_ratio + 0.15 * rank_score
+            if item.published_date:
+                score += 0.05 + _recency_bonus(item.published_date)
         scored.append((score, rank, item))
 
     scored.sort(key=lambda entry: (-entry[0], entry[1]))
@@ -182,7 +201,7 @@ def build_context(items: list[SearchItem]) -> str:
         return ""
     blocks: list[str] = []
     for index, item in enumerate(items, start=1):
-        snippet = clean_snippet(item.content)
+        snippet = clean_snippet(item.content)[:_MAX_SNIPPET_CHARS]
         header = f"[S{index}] {item.title.strip() or item.url}\nURL: {item.url}"
         if item.published_date:
             header += f"\n日期: {item.published_date}"

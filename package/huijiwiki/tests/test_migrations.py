@@ -80,13 +80,14 @@ async def test_fresh_database_applies_all(make_pool) -> None:
 async def test_legacy_database_is_adopted(make_pool) -> None:
     pool = await make_pool(ADOPT_DB)
     try:
-        # 模拟「包内建表时代」的库：表已存在，但没有版本表
-        for _, sql in load_schema_files():
-            await pool.execute(sql)
+        # 模拟「包内建表时代」的库：001 的表已存在，但没有版本表
+        files = load_schema_files()
+        await pool.execute(files[0][1])
         applied = await migrate(pool)
-        assert applied == []  # 历史版本被认定为已应用
+        # 001 被认定为已应用，其余版本照常执行
+        assert applied == [version for version, _ in files if version != files[0][0]]
         count = await pool.fetchval(f"SELECT count(*) FROM {VERSION_TABLE}")
-        assert count == 1
+        assert count == len(files)
     finally:
         await pool.close()
 

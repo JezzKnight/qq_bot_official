@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from huijiwiki.adapter import CatalogSpec, GameSpec, ImageItem, ImageRule
 from huijiwiki.client import HTTP_NOT_MODIFIED, WikiError
 from huijiwiki.config import KEEP_BUILDS, BuildLayout
+from huijiwiki.games.gbf_profile import apply_profile
 from huijiwiki.state import ImageProgress, PageState, State
 from huijiwiki.storage import ObjectStore, StorageError, content_type_for
 
@@ -128,6 +129,12 @@ async def check(client: WikiClient, layout: BuildLayout, spec: GameSpec) -> Chec
     )
 
 
+def _apply_profiles(records: dict[str, list[dict[str, Any]]]) -> None:
+    """给角色记录补上配队画像（roles/tags）。"""
+    for record in records.get("characters", []):
+        apply_profile(record)
+
+
 async def pull(
     client: WikiClient,
     layout: BuildLayout,
@@ -164,6 +171,8 @@ async def pull(
         fetched_abilities = await _fill_abilities(
             client, layout, spec, records[ability_key], state, opts
         )
+
+    _apply_profiles(records)
 
     thumbs: dict[str, int] = {}
     uploaded = 0
@@ -388,10 +397,17 @@ async def _fetch_page(  # noqa: PLR0913 - 分步函数，参数顺序固定
             raise BuildError(msg)
         payload = cached.read_bytes()
     else:
-        if response.body is None:
-            msg = f"{page} 返回空内容（HTTP {response.status}）"
-            raise BuildError(msg)
-        payload = response.body
+        payload = response.body or b""
+        if not payload.lstrip().startswith(b"{"):
+            # action=raw 偶发 200 空 body / 挑战页：退到 api.php 取正文
+            try:
+                payload = (await client.get_page_content(page)).encode()
+            except WikiError as exc:
+                if not cached.is_file():
+                    msg = f"{page} 取不到正文：{exc}"
+                    raise BuildError(msg) from exc
+                logger.warning("%s 取不到正文，沿用本地缓存：%s", page, exc)
+                payload = cached.read_bytes()
         cached.write_bytes(payload)
     last = response.last_modified or (previous.last_modified if previous else None)
     return payload, PageState(
@@ -424,6 +440,9 @@ async def _pull_images(  # noqa: PLR0913, PLR0917 - 分步函数，参数顺序�
         progress.complete = False
     target_dir = layout.thumbs_dir_for(catalog.key)
     target_dir.mkdir(parents=True, exist_ok=True)
+    retried, retried_sent = await _retry_failed(
+        client, target_dir, progress, upload=upload, upload_prefix=catalog.key
+    )
     saved, sent, scanned, cursor = await _download_new(
         client,
         target_dir,
@@ -431,15 +450,48 @@ async def _pull_images(  # noqa: PLR0913, PLR0917 - 分步函数，参数顺序�
         known_ids,
         start=progress.last,
         limit=options.image_limit,
+        failed=progress.failed,
         upload=upload,
         upload_prefix=catalog.key,
     )
+    saved += retried
+    sent += retried_sent
     progress.last = cursor
     if cursor is None:
         progress.complete = True
     logger.info(
         "%s：扫描 %d 张，新下载 %d 张，上传 %d 张", catalog.key, scanned, saved, sent
     )
+    return saved, sent
+
+
+async def _retry_failed(
+    client: WikiClient,
+    target_dir: Path,
+    progress: ImageProgress,
+    *,
+    upload: ObjectStore | None,
+    upload_prefix: str,
+) -> tuple[int, int]:
+    """重试上一轮失败的图；成功则从待办里移除。"""
+    saved = 0
+    sent = 0
+    for name, url in list(progress.failed.items()):
+        target = target_dir / name
+        if target.exists():
+            progress.failed.pop(name, None)
+            continue
+        try:
+            data = await client.download_image(url)
+        except WikiError as exc:
+            logger.warning("缩略图重试仍失败，留待下一轮：%s（%s）", name, exc)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        progress.failed.pop(name, None)
+        saved += 1
+        if upload is not None:
+            sent += await _upload_one(upload, upload_prefix, name, data)
     return saved, sent
 
 
@@ -451,6 +503,7 @@ async def _download_new(  # noqa: C901, PLR0913 - 分步函数，参数顺序固
     *,
     start: str | None,
     limit: int,
+    failed: dict[str, str],
     upload: ObjectStore | None,
     upload_prefix: str,
 ) -> tuple[int, int, int, str | None]:
@@ -477,11 +530,16 @@ async def _download_new(  # noqa: C901, PLR0913 - 分步函数，参数顺序固
             try:
                 data = await _download_one(client, target_dir, planned)
             except WikiError as exc:
-                # 单张图抓失败（网络抖动/代理断流）不该毁掉整轮构建，留给下次续跑
-                logger.warning("缩略图下载失败，跳过：%s（%s）", planned.name, exc)
+                # 单张图抓失败（网络抖动/代理断流）不该毁掉整轮构建；记进待办，
+                # 下一轮开跑时会先重试（枚举游标已经越过它，不能指望重扫）
+                failed[planned.local_name] = planned.url
+                logger.warning(
+                    "缩略图下载失败，记入待重试：%s（%s）", planned.name, exc
+                )
                 continue
             if data is None:
                 continue
+            failed.pop(planned.local_name, None)
             saved += 1
             if upload is not None:
                 pending.append(
@@ -737,6 +795,9 @@ def verify(
 def _missing_thumbs(
     layout: BuildLayout, key: str, catalog: CatalogSpec, ids: list[int]
 ) -> list[int]:
+    if catalog.image_rule is None:
+        # 皮肤这类没有缩略图文件，不参与缺口统计
+        return []
     covered: set[int] = set()
     directory = layout.thumbs_dir_for(key)
     if directory.is_dir():

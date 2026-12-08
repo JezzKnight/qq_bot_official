@@ -11,8 +11,10 @@ def test_set_my_name_is_registered() -> None:
 def test_core_tools_are_registered() -> None:
     for name in ("save_memory", "recall_memory", "search", "send_sticker"):
         assert name in TOOLS
+    for name in ("gbf_agent", "gbf_boss", "gbf_search"):
+        assert name in TOOLS
 
 
-def test_search_schema_only_exposes_query() -> None:
+def test_search_schema_exposes_query_and_mode() -> None:
     schema = get_tools_schema("search")[0]["function"]
-    assert set(schema["parameters"]["properties"]) == {"query"}
+    assert set(schema["parameters"]["properties"]) == {"query", "mode"}

@@ -24,6 +24,16 @@ news:
   # 是否把一天的更新画成一张速报图（没有中文字体时自动退回文字）
   card: true
 
+# GBF 专属子代理：主 agent 通过 gbf_agent 工具把 GBF 问题交给它。
+# 关掉后主 agent 回退到直接使用 gbf_lookup/gbf_boss 等工具。
+# 环境变量可覆盖：GBF_AGENT_ENABLED / GBF_AGENT_MODEL / GBF_AGENT_MAX_ROUNDS
+agent:
+  enabled: true
+  # 留空=使用 model.yaml 的默认对话模型
+  model: ""
+  # 现场取数要跑「读 wiki → 搜 NGA → 核对角色 → 回答」，给足轮次。
+  max_rounds: 8
+
 # 图片等二进制资产放哪：把缩略图/卡片传到对象存储，Bot 用时再取。
 # 所有游戏共用 bucket=game，各游戏一个前缀，避免互相踩。
 storage:

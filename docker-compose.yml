@@ -1,0 +1,36 @@
+# 用法：
+#   1) 准备 .env（至少填 QQ 的 AppID/Secret、DATABASE_URL、DEEPSEEK_API_KEY）
+#   2) docker compose build
+#   3) docker compose up -d
+#   4) docker compose logs -f
+#
+# 网络：默认 host 模式，容器直接用宿主机网络，
+#   .env 里的 DATABASE_URL/S3 地址（127.0.0.1 或内网 IP）原样可用；
+#   如果 PostgreSQL 也在 docker 网络里、想用容器名访问，
+#   把 network_mode 改成 bridge + networks: [1panel-network]，
+#   并把 DATABASE_URL 的主机名换成容器名（如 pg:5432）。
+services:
+  qqbot:
+    build: .
+    image: qqbot-official:local
+    container_name: qqbot
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'python bot.py' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+# 若改用 bridge 网络，取消下面注释：
+#networks:
+#  1panel-network:
+#    external: true

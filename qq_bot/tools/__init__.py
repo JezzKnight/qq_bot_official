@@ -11,6 +11,11 @@ from .context import (
     current_videos,
     queue_image,
 )
+
+# GBF 子代理入口；要彻底剥离时删掉这条 import（并把 config 的 agent.enabled 设 false）。
+from .gbf_agent_tool import gbf_agent
+from .gbf_boss_tool import gbf_boss
+from .gbf_search_tool import gbf_search
 from .gbf_tool import gbf_lookup
 from .query_chat_history import query_chat_history
 from .recall_memory import recall_memory
@@ -32,7 +37,10 @@ __all__ = [
     "current_search_tracker",
     "current_sender_name",
     "current_videos",
+    "gbf_agent",
+    "gbf_boss",
     "gbf_lookup",
+    "gbf_search",
     "get_tools_schema",
     "query_chat_history",
     "queue_image",
