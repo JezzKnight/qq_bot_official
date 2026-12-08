@@ -13,7 +13,8 @@ if [ ! -x "$PY" ]; then
 fi
 
 # 关掉环境代理：WSL 的 autoProxy 会把国内请求（QQ 图床等）也导向境外代理（见 note §77.5）
-unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy 2>/dev/null || true
+# NO_PROXY 里的 IPv6 通配（[ff00::*]）还会让 httpx 解析代理时抛 InvalidURL，一并清掉。
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy 2>/dev/null || true
 
 while true; do
     echo "[$(date '+%F %T')] Starting QQ Bot..."
