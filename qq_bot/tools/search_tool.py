@@ -58,6 +58,8 @@ async def _get_pipeline() -> SearchPipeline:
         "带「最新、现在、今年、最近」的问题必须先查，不要凭印象回答。"
         "query 尽量具体，带对象、时间、地区；结果不足时系统会自动换关键词补查一次。"
         "配队、轴、具体配置这类需要细节的问题用 mode=deep 取正文；"
+        "游戏资料（碧蓝幻想、棕色尘埃 2 等）先看本地数据工具，"
+        "联网时 query 用 site: 限定在 NGA / 巴哈姆特 / 灰机 wiki / gamekee；"
         "一般事实查询用默认 fast。"
     ),
     parameters={

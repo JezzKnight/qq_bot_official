@@ -99,3 +99,21 @@ cp .env.example .env && chmod 600 .env
 - QQ 开放平台 → 开发设置 → IP 白名单 填服务器固定公网 IP；群主需开启「接收全量消息」。
 - 日常升级：`git pull && uv sync --frozen && sudo systemctl restart qqbot`。
 
+## 用 Docker 部署（替代 systemd）
+
+仓库自带 `Dockerfile` 和 `docker-compose.yml`，镜像里已经装好 `ffmpeg` 与 `fonts-noto-cjk`（视频抽帧、速报图都依赖它们），不用在宿主机再装 Python/uv。
+
+```bash
+git clone <仓库地址> /opt/qq_bot_official && cd /opt/qq_bot_official
+cp .env.example .env && chmod 600 .env   # 按注释填 QQ/DATABASE_URL/API Key
+docker compose build
+docker compose up -d
+docker compose logs -f --tail=100
+```
+
+- `docker-compose.yml` 默认 **host 网络**：容器直接用宿主机网卡，`.env` 里 `DATABASE_URL=postgresql://...@127.0.0.1:5432/...` 和对象存储地址都原样可用。
+- 如果 PostgreSQL 也跑在 docker 网络里（比如 1Panel 的 `1panel-network`）：把注释里的 `network_mode`/`networks` 打开，改成 `bridge`，并把 `DATABASE_URL` 的主机名换成 PG 容器名。
+- `data/`、`logs/` 通过 volume 挂进容器；升级就是 `git pull && docker compose build && docker compose up -d`。
+- 容器只跑 `python bot.py`（不再用 `run_bot.sh` 的死循环，重启交给 `restart: unless-stopped`）；群里的 `/reboot` 会让容器退出，Docker 会自动拉起。
+- 排错：`docker compose ps`（健康检查看进程在不在）、`docker compose exec qqbot python -m qq_bot.gbf find 莉莉`。
+
