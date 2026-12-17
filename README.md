@@ -85,6 +85,16 @@ docker compose -f docker-compose.example.yaml up -d --build
 docker compose -f docker-compose.example.yaml logs -f qqbot
 ```
 
+构建时通过 PyPI 安装固定版本的 `uv`。访问 PyPI 较慢时，可以给这个安装步骤指定国内镜像。使用本机 `docker-compose.yaml` 时省略 `-f docker-compose.example.yaml`。
+
+```bash
+docker compose -f docker-compose.example.yaml build \
+  --build-arg UV_INSTALL_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple qqbot
+docker compose -f docker-compose.example.yaml up -d qqbot
+```
+
+应用依赖继续按 `uv.lock` 中记录的来源安装。`UV_INSTALL_INDEX_URL` 只用于安装 `uv`。
+
 需要采样时先在 QQ 群开启全量消息，再在 `.env` 里设置 `QQ_GROUP_FULL_MESSAGES=true` 和 `QQ_AT_SAMPLING_ENABLED=true`，然后重新运行 `up -d`。部署模板是 `docker-compose.example.yaml`。本机覆盖文件 `docker-compose.yaml` 和 `.env` 由 Git 忽略。
 
 样本位于宿主机的 `data/at-samples/`，每个明确 @ 的平台消息对应一个 JSON 文件。`trigger` 是实际 @ 事件，`history` 是处理该事件之前观察到的同群最近 30 条消息，包含先前已经确认发送的 bot 消息。`replies` 按 QQ API 确认的每条回复追加，文本取发送时的内容，图片等媒体只记类型。发送失败的分段没有确认记录，发送成功的其他分段正常保留。
