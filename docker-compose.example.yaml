@@ -1,0 +1,18 @@
+services:
+  qqbot:
+    build: .
+    image: qqbot-official:local
+    restart: unless-stopped
+    init: true
+    # Linux host networking lets the existing localhost PostgreSQL DSN work.
+    network_mode: host
+    user: "${QQBOT_UID:-1000}:${QQBOT_GID:-1000}"
+    env_file:
+      - .env
+    environment:
+      HOST: 127.0.0.1
+      HOME: /tmp
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs

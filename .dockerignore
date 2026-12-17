@@ -1,0 +1,15 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!bot.py
+!config/
+!config/**
+!prompts/
+!prompts/**
+!qq_bot/
+!qq_bot/**
+**/.env*
+**/__pycache__
+**/*.pyc

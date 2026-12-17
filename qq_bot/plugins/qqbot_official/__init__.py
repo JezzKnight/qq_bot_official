@@ -9,6 +9,8 @@ import logging
 import os
 import time
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 from nonebot import get_driver, get_plugin_config, on_message, on_notice
 from nonebot.adapters.qq import (
@@ -19,8 +21,11 @@ from nonebot.adapters.qq import (
     MessageSegment,
 )
 from nonebot.adapters.qq.event import QQMessageEvent
+from nonebot.adapters.qq.models.qq import PostGroupMessagesReturn
+from nonebot.message import event_preprocessor
 from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule
+from nonebot.typing import T_State
 
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat import conversation, passive_window, presence
@@ -36,6 +41,7 @@ from qq_bot.platform.qqbot.incoming import (
     is_group_trigger,
 )
 from qq_bot.platform.qqbot.reply import QQReply
+from qq_bot.platform.qqbot.sampling import AtReplaySampler, recording_replies
 from qq_bot.services.config import AiChatConfig
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
@@ -105,6 +111,43 @@ _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {
     "yes",
     "on",
 }
+_AT_SAMPLER = (
+    AtReplaySampler(Path("data/at-samples"), full_group_messages=_FULL_GROUP)
+    if os.getenv("QQ_AT_SAMPLING_ENABLED", "").strip().lower()
+    in {"1", "true", "yes", "on"}
+    else None
+)
+_SAMPLE_STATE_KEY = "qq_at_replay_sample"
+
+
+@event_preprocessor
+async def _sample_group_event(
+    bot: Bot, event: GroupMessageCreateEvent, state: T_State
+) -> None:
+    if _AT_SAMPLER is None:
+        return
+    try:
+        sample = _AT_SAMPLER.receive(bot.self_id, event)
+        if sample is not None:
+            state[_SAMPLE_STATE_KEY] = sample
+    except Exception as exc:  # noqa: BLE001 —— 采样异常不能导致 NoneBot 忽略事件
+        logger.warning("QQ 群消息采样失败 error=%s", type(exc).__name__)
+
+
+@Bot.on_called_api
+async def _sample_group_send(
+    bot: Bot, exception: Exception | None, api: str, data: dict[str, Any], result: Any
+) -> None:
+    if (
+        _AT_SAMPLER is not None
+        and api == "post_group_messages"
+        and exception is None
+        and isinstance(result, PostGroupMessagesReturn)
+    ):
+        try:
+            _AT_SAMPLER.sent(bot.self_id, data, result)
+        except Exception as exc:  # noqa: BLE001 —— 采样异常不能改变 QQ 发送结果
+            logger.warning("QQ 群回复采样失败 error=%s", type(exc).__name__)
 
 
 async def _is_full_group(event: QQMessageEvent) -> bool:
@@ -336,11 +379,12 @@ if _FULL_GROUP:
 
 
 @command_matcher.handle()
-async def handle_cmd(bot: Bot, event: QQMessageEvent) -> None:
+async def handle_cmd(bot: Bot, event: QQMessageEvent, state: T_State) -> None:
     repo = await get_memory()
     reply = QQReply(bot, event)
     # 不在这里拦截 None：/reboot 不依赖记忆库，仍然可用
-    await handle_command(event, reply, repo)
+    with recording_replies(state.get(_SAMPLE_STATE_KEY)):
+        await handle_command(event, reply, repo)
 
 
 @model_button_matcher.handle()
@@ -369,8 +413,9 @@ async def handle_model_button(bot: Bot, event: InteractionCreateEvent) -> None:
 
 
 @group_matcher.handle()
-async def handle_group_at(bot: Bot, event: QQMessageEvent) -> None:
-    await _dispatch(bot, event)
+async def handle_group_at(bot: Bot, event: QQMessageEvent, state: T_State) -> None:
+    with recording_replies(state.get(_SAMPLE_STATE_KEY)):
+        await _dispatch(bot, event)
 
 
 @c2c_matcher.handle()

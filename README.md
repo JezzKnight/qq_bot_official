@@ -35,6 +35,7 @@ QQ | Bot <AppID> connected
 | `QQ_BOTS` | 机器人 AppID/AppSecret/intent（JSON；按钮面板需要 `interaction:true`）|
 | `QQ_IS_SANDBOX` | 是否沙盒 |
 | `QQ_GROUP_FULL_MESSAGES` | 群主开启全量消息后设 true |
+| `QQ_AT_SAMPLING_ENABLED` | 设 true 后保存明确 @ bot 的回放样本，默认 false |
 | `DATABASE_URL` | PostgreSQL 一行连接串（`postgresql://user:password@host:5432/db`，特殊字符需 URL 编码）|
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
@@ -70,6 +71,25 @@ prompts/chat/           # chain.yaml + 各模块
 - 被动回复每条消息有次数上限（当前按 4 段控制）
 - 定时提醒/主动消息未实现（相关工具与调度代码已移除）
 - 视频工具：单次最多 30 分钟 / 512MB、默认 12 帧；无 ASR，B 站 AI 字幕需要 Cookie；抖音未重点验证
+
+## Docker 部署与 @ 回放采样
+
+在有 Docker Compose 的 Linux 服务器上运行。示例使用宿主机网络，容器可沿用已有 PostgreSQL 的 `127.0.0.1` 连接串。`.env` 使用自己的 QQ、模型和数据库配置。已有 PostgreSQL 应先创建目标数据库，应用首次连接时会运行现有的表结构迁移。
+
+```bash
+cp -n .env.example .env
+install -d -m 700 data logs
+export QQBOT_UID="$(id -u)" QQBOT_GID="$(id -g)"
+docker compose -f docker-compose.example.yaml config --quiet
+docker compose -f docker-compose.example.yaml up -d --build
+docker compose -f docker-compose.example.yaml logs -f qqbot
+```
+
+需要采样时先在 QQ 群开启全量消息，再在 `.env` 里设置 `QQ_GROUP_FULL_MESSAGES=true` 和 `QQ_AT_SAMPLING_ENABLED=true`，然后重新运行 `up -d`。部署模板是 `docker-compose.example.yaml`。本机覆盖文件 `docker-compose.yaml` 和 `.env` 由 Git 忽略。
+
+样本位于宿主机的 `data/at-samples/`，每个明确 @ 的平台消息对应一个 JSON 文件。`trigger` 是实际 @ 事件，`history` 是处理该事件之前观察到的同群最近 30 条消息，包含先前已经确认发送的 bot 消息。`replies` 按 QQ API 确认的每条回复追加，文本取发送时的内容，图片等媒体只记类型。发送失败的分段没有确认记录，发送成功的其他分段正常保留。
+
+采样器在进程内保存普通群消息的近期窗口，只有明确 @ 时才把该窗口写入样本。刚启动、尚未收到足够消息或平台全量接收未开启时，`history` 可能短于 30 条。回放时可直接读取这些 JSON，按 `trigger` 和 `history` 组装 A/B 的共同输入，用 `replies` 核对线上实际回复。样本含群聊原文，请保存在受控目录。
 
 ## 部署到服务器（固定 IP + Docker PostgreSQL + systemd）
 
