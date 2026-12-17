@@ -74,18 +74,16 @@ prompts/chat/           # chain.yaml + 各模块
 
 ## Docker 部署与 @ 回放采样
 
-在有 Docker Compose 的 Linux 服务器上运行。示例使用宿主机网络，容器可沿用已有 PostgreSQL 的 `127.0.0.1` 连接串。`.env` 使用自己的 QQ、模型和数据库配置。已有 PostgreSQL 应先创建目标数据库，应用首次连接时会运行现有的表结构迁移。
+在有 Docker Compose 的 Linux 服务器上运行。示例把 bot 接入 1Panel 已创建的 `1panel-network`。在 `.env` 中将 `DATABASE_URL` 的主机改为该网络中 PostgreSQL 的容器名或网络别名，端口使用容器内端口（默认 `5432`）。沿用已有的数据库账户和目标数据库，应用首次连接时会运行现有的表结构迁移。
 
 ```bash
 cp -n .env.example .env
+cp -n docker-compose.example.yaml docker-compose.yaml
 install -d -m 700 data logs
 export QQBOT_UID="$(id -u)" QQBOT_GID="$(id -g)"
-docker compose -f docker-compose.example.yaml config --quiet
-docker compose -f docker-compose.example.yaml up -d --build
-docker compose -f docker-compose.example.yaml logs -f qqbot
 ```
 
-访问 PyPI 较慢时，可以为 Docker 构建指定国内镜像。
+填写 `.env` 中的 QQ、模型和数据库配置后运行 `docker compose up -d --build`。访问 PyPI 较慢时，可以为构建指定国内镜像。
 
 ```bash
 docker compose build --build-arg UV_INSTALL_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple && docker compose up -d
