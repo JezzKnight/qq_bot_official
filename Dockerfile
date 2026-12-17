@@ -17,7 +17,11 @@ RUN python -m pip install --disable-pip-version-check --no-cache-dir \
 
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv export --locked --no-dev --no-emit-project > /tmp/qqbot-requirements.txt \
+ && uv venv \
+ && uv pip sync --require-hashes --default-index "$UV_INSTALL_INDEX_URL" /tmp/qqbot-requirements.txt \
+ && rm /tmp/qqbot-requirements.txt
 
 COPY bot.py ./
 COPY config ./config

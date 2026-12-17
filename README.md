@@ -85,15 +85,13 @@ docker compose -f docker-compose.example.yaml up -d --build
 docker compose -f docker-compose.example.yaml logs -f qqbot
 ```
 
-构建时通过 PyPI 安装固定版本的 `uv`。访问 PyPI 较慢时，可以给这个安装步骤指定国内镜像。使用本机 `docker-compose.yaml` 时省略 `-f docker-compose.example.yaml`。
+访问 PyPI 较慢时，可以为 Docker 构建指定国内镜像。
 
 ```bash
-docker compose -f docker-compose.example.yaml build \
-  --build-arg UV_INSTALL_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple qqbot
-docker compose -f docker-compose.example.yaml up -d qqbot
+docker compose build --build-arg UV_INSTALL_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple && docker compose up -d
 ```
 
-应用依赖继续按 `uv.lock` 中记录的来源安装。`UV_INSTALL_INDEX_URL` 只用于安装 `uv`。
+这条命令使用本机的 `docker-compose.yaml`。`UV_INSTALL_INDEX_URL` 同时用于安装 `uv` 和应用依赖，应用依赖的版本与文件哈希仍由 `uv.lock` 指定。构建器缓存已下载的依赖，供同一构建器的后续构建使用。
 
 需要采样时先在 QQ 群开启全量消息，再在 `.env` 里设置 `QQ_GROUP_FULL_MESSAGES=true` 和 `QQ_AT_SAMPLING_ENABLED=true`，然后重新运行 `up -d`。部署模板是 `docker-compose.example.yaml`。本机覆盖文件 `docker-compose.yaml` 和 `.env` 由 Git 忽略。
 
