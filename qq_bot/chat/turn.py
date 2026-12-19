@@ -375,6 +375,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         response = await client.chat(
             messages=messages,
             model=api_model_name(model_name),
+            session_id=session_id,
             temperature=model_params.temperature,
             max_tokens=model_params.max_tokens,
             tools=get_tools_schema(*tool_names),

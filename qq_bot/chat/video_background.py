@@ -51,7 +51,7 @@ class VideoJob:
     system_prompt: str
     history: list[ChatMessage]
     model_name: str
-    temperature: float
+    temperature: float | None
     max_tokens: int
     max_context_tokens: int
     memory: Any
@@ -162,9 +162,13 @@ async def _answer(job: VideoJob, note: str) -> str:
         )
     )
     messages = trim_messages(messages, job.max_context_tokens)
+    session_id = (
+        f"group_{job.group_id}" if job.group_id is not None else f"user_{job.sender_id}"
+    )
     response = await client.chat(
         messages=messages,
         model=api_model_name(job.model_name),
+        session_id=session_id,
         temperature=job.temperature,
         max_tokens=min(job.max_tokens, 1200),
     )

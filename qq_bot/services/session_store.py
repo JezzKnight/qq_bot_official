@@ -45,10 +45,12 @@ def _save_session_models():
 
 
 def get_session_model(session_id: str, default_model: str) -> str:
-      """获取当前会话使用的模型名，没有覆盖则用默认值"""
-      if _models_file is None:
-            _load_session_models()
-      return _session_models.get(session_id, default_model)
+    """获取当前会话使用的模型名，没有覆盖则用默认值"""
+    if _models_file is None:
+        _load_session_models()
+    model = _session_models.get(session_id, default_model)
+    # 旧文件中的选择迁移到已替换的新模型。
+    return "glm-5.4" if model == "oc-glm-5.3-flash" else model
 
 
 def set_session_model(session_id: str, model: str):

@@ -35,7 +35,7 @@ def _env(name: str) -> str:
 class ModelParams:
     """单次对话调用使用的参数。"""
 
-    temperature: float = 1.0
+    temperature: float | None = 1.0
     max_tokens: int = 16384
     timeout: float = 180.0
     connect_timeout: float = 10.0
@@ -116,8 +116,9 @@ class ModelRegistry:
 def _as_params(raw: dict[str, Any] | None, base: ModelParams) -> ModelParams:
     """合并 defaults 与条目级参数。"""
     raw = raw or {}
+    temperature = raw.get("temperature", base.temperature)
     return ModelParams(
-        temperature=float(raw.get("temperature", base.temperature)),
+        temperature=float(temperature) if temperature is not None else None,
         max_tokens=int(raw.get("max_tokens", base.max_tokens)),
         timeout=float(raw.get("timeout", base.timeout)),
         connect_timeout=float(raw.get("connect_timeout", base.connect_timeout)),

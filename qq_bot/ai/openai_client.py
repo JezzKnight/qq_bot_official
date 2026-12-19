@@ -1,5 +1,6 @@
 import asyncio
 from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import httpx
 
@@ -38,12 +39,19 @@ class OpenaiCompatClient:
         messages: list[ChatMessage],
         model: str | None = None,
         tools=None,
+        session_id: str | None = None,
         **kwargs,
     ) -> ChatResponse:
         """
         封装httpx通过post直接向模型供应商发请求，返回解析后的内容
         """
         headers = {"Authorization": f"Bearer {self.api_key}"}
+        if self.base_url == "https://opencode.ai/inference/go/openai/v1/chat/completions":
+            # 同一会话及工具循环使用相同 UUID，不直接发送 QQ OpenID。
+            go_session = (
+                uuid5(NAMESPACE_URL, f"qqbot:{session_id}") if session_id else uuid4()
+            )
+            headers["x-opencode-session"] = str(go_session)
         # API接口不接受null值，直接get获取没填就会得到null
         payload: dict[str, Any] = {
             "model": model or self.default_model,
@@ -92,7 +100,7 @@ class OpenaiCompatClient:
             payload_messages.append(msg)
         payload["messages"] = payload_messages
         # 模型参数传入
-        if "temperature" in kwargs:
+        if kwargs.get("temperature") is not None:
             payload["temperature"] = kwargs["temperature"]
         if "max_tokens" in kwargs:
             payload["max_tokens"] = kwargs["max_tokens"]
