@@ -1,6 +1,11 @@
 services:
   qqbot:
-    build: .
+    container_name: qqbot
+    build:
+      context: .
+      # 使用默认 PyPI 源时，注释掉下面的 args: 和 UV_INSTALL_INDEX_URL 两行。
+      args:
+        UV_INSTALL_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
     image: qqbot-official:local
     restart: unless-stopped
     init: true

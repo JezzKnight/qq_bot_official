@@ -71,7 +71,8 @@ models:
     api_key_env: OPENCODE_API_KEY
     params:
       max_tokens: 8192
-  - name: glm-5.4
+  - name: oc-glm-5.4
+    api_model: glm-5.4
     base_url: https://opencode.ai/inference/go/openai/v1
     api_key_env: OPENCODE_API_KEY
   - name: oc-qwen4-max

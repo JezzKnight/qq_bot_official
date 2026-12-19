@@ -50,7 +50,7 @@ def get_session_model(session_id: str, default_model: str) -> str:
         _load_session_models()
     model = _session_models.get(session_id, default_model)
     # 旧文件中的选择迁移到已替换的新模型。
-    return "glm-5.4" if model == "oc-glm-5.3-flash" else model
+    return "oc-glm-5.4" if model in ("oc-glm-5.3-flash", "glm-5.4") else model
 
 
 def set_session_model(session_id: str, model: str):

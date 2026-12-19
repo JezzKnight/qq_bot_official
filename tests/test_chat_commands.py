@@ -5,6 +5,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from qq_bot.chat.commands import parse_command
 
 
@@ -40,8 +42,9 @@ def test_model_keyboard_buttons() -> None:
     assert all(a.permission.type == 2 for a in actions)
 
 
+@pytest.mark.parametrize("previous_model", ["oc-glm-5.3-flash", "glm-5.4"])
 async def test_model_command_sends_text_and_switches_model(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, previous_model
 ) -> None:
     import nonebot
 
@@ -62,7 +65,7 @@ async def test_model_command_sends_text_and_switches_model(
         ),
     )
     saved = tmp_path / "session_models.json"
-    saved.write_text('{"group_group": "oc-glm-5.3-flash"}', encoding="utf-8")
+    saved.write_text(f'{{"group_group": "{previous_model}"}}', encoding="utf-8")
     monkeypatch.setenv("SESSION_MODELS_FILE", str(saved))
     monkeypatch.setenv("OPENCODE_API_KEY", "test-key")
     monkeypatch.setattr(session_store, "_models_file", None)
@@ -72,7 +75,8 @@ async def test_model_command_sends_text_and_switches_model(
     await commands._model(None, reply, "")
     reply.passive.assert_awaited_once()
     message = reply.passive.await_args.args[0]
-    assert "glm-5.4 ←当前" in message
+    assert "oc-glm-5.4 ←当前" in message
+    assert "\n  glm-5.4" not in message
     assert "oc-glm-5.3-flash" not in message
     assert all(name in message for name in registry.names())
 

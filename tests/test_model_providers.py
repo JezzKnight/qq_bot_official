@@ -38,6 +38,10 @@ def test_every_model_declares_key_env_and_https_endpoint() -> None:
         assert spec.api_key_env, f"{name} 未声明 api_key_env"
         assert spec.base_url.startswith("https://"), f"{name} 端点必须是 https"
         assert " " not in spec.provider_model, f"{name} 的 model 字段含空格"
+        if spec.api_key_env == "OPENCODE_API_KEY":
+            assert name.startswith("oc-")
+        if spec.api_key_env == "SILICONFLOW_API_KEY":
+            assert name.startswith("sf-")
 
 
 def test_default_model_exists() -> None:
@@ -83,7 +87,7 @@ def test_opencode_go_models_and_parameters() -> None:
     registry = _registry()
     expected = {
         "oc-deepseek-v41-flash": "deepseek-v4.1-flash",
-        "glm-5.4": "glm-5.4",
+        "oc-glm-5.4": "glm-5.4",
         "oc-qwen4-max": "qwen4-max",
         "oc-gemini-4-argon": "gemini-4-argon",
         "oc-kimi-k3.1-pro": "kimi-k3.1-pro",
@@ -91,6 +95,7 @@ def test_opencode_go_models_and_parameters() -> None:
         "oc-gpt-6-luna": "gpt-6-luna",
     }
     assert registry.get("oc-glm-5.3-flash") is None
+    assert registry.get("glm-5.4") is None
     for name, model in expected.items():
         spec = registry.get(name)
         assert spec is not None
@@ -99,7 +104,7 @@ def test_opencode_go_models_and_parameters() -> None:
         assert spec.api_key_env == "OPENCODE_API_KEY"
     for name in ("oc-gemini-4-argon", "oc-kimi-k3.1-pro", "oc-claude-haiku-5-5"):
         assert registry.params_for(name).temperature is None
-    assert registry.params_for("glm-5.4").temperature == 1.0
+    assert registry.params_for("oc-glm-5.4").temperature == 1.0
 
 
 async def test_opencode_go_session_header_and_request_parameters() -> None:
