@@ -16,6 +16,9 @@ EXPECTED_TABLES = {
     "stickers",
     "video_notes",
     "schema_version",
+    "user_profile_attributes",
+    "user_profile_evidence",
+    "group_profile_progress",
 }
 
 
@@ -25,11 +28,11 @@ async def test_migrations_create_all_tables(db) -> None:
 
 
 async def test_schema_version_is_one(db) -> None:
-    assert await db.fetchval("SELECT max(version) FROM schema_version") == 12
+    assert await db.fetchval("SELECT max(version) FROM schema_version") == 13
 
 
 async def test_migrations_idempotent(db) -> None:
-    assert await apply_migrations(db) == 12
+    assert await apply_migrations(db) == 13
 
 
 async def test_all_tables_and_columns_have_comments(db) -> None:

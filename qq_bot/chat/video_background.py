@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from qq_bot.ai import usage_context
 from qq_bot.ai.types import ChatMessage, ModelRequestError
+from qq_bot.chat.group_context import pack_group_payload
 from qq_bot.chat.persist import persist_assistant
 from qq_bot.chat.session_lock import group_session_key, session_lock
 from qq_bot.memory.assembler import trim_messages
@@ -57,6 +58,7 @@ class VideoJob:
     memory: Any
     schedule: Callable[[str], None] | None
     typing_delay: bool = True
+    group_payload: dict | None = None
 
 
 def _job_key(thread_id: int, message_id: str) -> tuple[int, str]:
@@ -156,17 +158,18 @@ async def _answer(job: VideoJob, note: str) -> str:
         "只依据记录，不要编造；不要说你没有看过视频；口语化、简短。"
     )
     messages = [ChatMessage(role="system", content=system)]
-    messages.extend(job.history)
     question = job.question
     question_block = (
         "" if question and question in job.user_text else f"\n[用户问题]\n{question}"
     )
-    messages.append(
-        ChatMessage(
-            role="user",
-            content=(f"{job.user_text}{question_block}\n\n[视频分析记录]\n{note}"),
-        )
-    )
+    if job.group_payload is not None:
+        job.group_payload["trigger"]["video_analysis"] = note
+        job.group_payload["trigger"]["question"] = job.question
+        content = pack_group_payload(job.group_payload, system, job.max_context_tokens)
+    else:
+        messages.extend(job.history)
+        content = f"{job.user_text}{question_block}\n\n[视频分析记录]\n{note}"
+    messages.append(ChatMessage(role="user", content=content))
     messages = trim_messages(messages, job.max_context_tokens)
     session_id = (
         f"group_{job.group_id}" if job.group_id is not None else f"user_{job.sender_id}"

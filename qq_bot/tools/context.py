@@ -17,6 +17,9 @@ current_scope: contextvars.ContextVar[str] = contextvars.ContextVar("current_sco
 current_sender_name: contextvars.ContextVar[str] = contextvars.ContextVar(
     "current_sender_name"
 )
+current_source_message_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "current_source_message_id", default=None
+)
 current_search_tracker: contextvars.ContextVar[SearchTracker | None] = (
     contextvars.ContextVar("current_search_tracker", default=None)
 )

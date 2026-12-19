@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
+
+if TYPE_CHECKING:
+    from datetime import datetime
 
 
 @dataclass(frozen=True)
@@ -56,6 +59,11 @@ class Incoming:
     caps: PlatformCaps
     hint: str = ""  # 仅给本轮 system prompt 的旁注，不写进用户原文
     auto_reply: bool = False  # 自动接话（非被动回复）时置 True
+    speaker_kind: str = "human"
+    mentions: tuple[str, ...] | None = None
+    reply_to: str | None = None
+    observed_at: datetime | None = None
+    trigger_message_id: str | None = None  # 空 @ 回捞时保留实际触发事件
 
     @property
     def is_group(self) -> bool:

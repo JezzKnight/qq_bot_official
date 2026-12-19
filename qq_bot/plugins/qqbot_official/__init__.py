@@ -159,10 +159,18 @@ group_matcher = on_message(rule=Rule(_is_group_at), priority=10, block=True)
 c2c_matcher = on_message(rule=Rule(_is_c2c), priority=10, block=True)
 
 
-def _event_mentions(
-    event: QQMessageEvent, bot_id: str
-) -> tuple[tuple[str, ...], bool]:
+def _event_mentions(event: QQMessageEvent, bot_id: str) -> tuple[tuple[str, ...], bool]:
     """解析出 @ 的 openid 序列与是否 @ 了 bot。"""
+    structured = getattr(event, "mentions", None)
+    if structured is not None:
+        return (
+            tuple(
+                str(mention.member_openid)
+                for mention in structured
+                if getattr(mention, "member_openid", None)
+            ),
+            is_group_trigger(event),
+        )
     mentions: list[str] = []
     mention_bot = False
     try:
@@ -241,6 +249,7 @@ def _carry_last_message(incoming: Incoming) -> Incoming | None:
         incoming,
         text=node.text,
         message_id=message_id,
+        trigger_message_id=incoming.message_id,
         hint="（用户刚才发了这句，紧接着只 @ 了你一下，想让你回应它）",
     )
 
@@ -323,8 +332,10 @@ async def _record_full_message(
     接话，构造两次纯属浪费。
     """
     author = getattr(event, "author", None)
-    if getattr(author, "bot", False):
-        return
+    if getattr(author, "bot", False) and str(
+        getattr(author, "id", None) or getattr(author, "member_openid", "")
+    ) == str(bot.self_id):
+        return  # 本 Bot 回复由发送路径记录；其他 Bot 也是群聊语境的一部分。
     if incoming is None:
         incoming = qq_from_event(event, reply=QQReply(bot, event))
     if not incoming.text and not incoming.images:
@@ -337,7 +348,11 @@ async def _record_full_message(
     if incoming.display_name:
         try:
             await repo.refresh_member_name(
-                group_id=gid, user_id=uid, card="", nickname=incoming.display_name
+                group_id=gid,
+                user_id=uid,
+                card="",
+                nickname=incoming.display_name,
+                speaker_kind=incoming.speaker_kind,
             )
         except Exception:
             logger.debug("QQ 成员名刷新失败", exc_info=True)
@@ -351,9 +366,14 @@ async def _record_full_message(
         group_id=gid,
         sender_id=uid,
         role="user",
-        content=f'<user identity id="{uid}" name="{name}"/>\n{content}',
+        content=content,
         sender_name=name,
         external_id=incoming.message_id,
+        speaker_kind=incoming.speaker_kind,
+        mentions=list(incoming.mentions) if incoming.mentions is not None else None,
+        reply_to=incoming.reply_to,
+        observed_at=incoming.observed_at,
+        images=[{"type": ref.kind} for ref in incoming.images] or None,
     )
     schedule_compress(gid)
 

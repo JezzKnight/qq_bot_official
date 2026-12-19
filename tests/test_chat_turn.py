@@ -83,9 +83,6 @@ def patched(monkeypatch, repo):
     monkeypatch.setattr(
         turn_mod, "build_private_injection", lambda _uid: _async_value("")
     )
-    monkeypatch.setattr(
-        turn_mod, "build_memory_injection", lambda *_a, **_k: _async_value(("", []))
-    )
     monkeypatch.setattr(turn_mod, "schedule_compress", lambda _gid: None)
     return client
 
@@ -112,22 +109,32 @@ def _incoming(reply: FakeReply, *, group: str | None = None) -> Incoming:
 
 @pytest.mark.parametrize("after_tool", [False, True])
 async def test_failed_turn_keeps_usage_and_user_without_error_dialogue(
-    monkeypatch, after_tool,
+    monkeypatch,
+    after_tool,
 ) -> None:
     repo = SimpleNamespace(
         ensure_thread=AsyncMock(return_value=1),
         preferred_name=AsyncMock(return_value=None),
         append=AsyncMock(),
+        refresh_member_name=AsyncMock(),
+        list_names=AsyncMock(return_value=[]),
+        list_members=AsyncMock(return_value=[]),
     )
     responses = []
     if after_tool:
-        responses.append(ChatResponse(
-            tool_calls=[{"id": "call-test", "type": "function", "function": {
-                "name": "search", "arguments": '{"query":"测试"}'
-            }}],
-            prompt_tokens=10,
-            completion_tokens=3,
-        ))
+        responses.append(
+            ChatResponse(
+                tool_calls=[
+                    {
+                        "id": "call-test",
+                        "type": "function",
+                        "function": {"name": "search", "arguments": '{"query":"测试"}'},
+                    }
+                ],
+                prompt_tokens=10,
+                completion_tokens=3,
+            )
+        )
     responses.append(ChatResponse(error="messages[1].name unsupported"))
     client = SimpleNamespace(chat=AsyncMock(side_effect=responses))
     monkeypatch.setattr(turn_mod, "get_memory", AsyncMock(return_value=repo))
@@ -138,7 +145,6 @@ async def test_failed_turn_keeps_usage_and_user_without_error_dialogue(
     monkeypatch.setattr(
         turn_mod, "build_context", AsyncMock(return_value=ContextParts())
     )
-    monkeypatch.setattr(turn_mod, "members_xml", AsyncMock(return_value=None))
     monkeypatch.setattr(turn_mod, "catalog_text", lambda: "")
     monkeypatch.setattr(turn_mod, "schedule_compress", lambda *_args: None)
     monkeypatch.setitem(

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from qq_bot.platform.ports import Incoming
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,12 +22,36 @@ async def persist_user(  # noqa: PLR0913 —— 一行的完整列，拆开会�
     sender_name: str,
     user_text: str,
     external_id: str | None = None,
-) -> None:
+    incoming: Incoming | None = None,
+) -> int | None:
     """只写用户消息；后台任务需要先把用户消息落库，再慢慢生成回复。"""
     if memory is None or thread_id is None:
-        return
+        return None
+    if incoming is not None and group_id is not None:
+        try:
+            await memory.refresh_member_name(
+                group_id=group_id,
+                user_id=sender_id,
+                card="",
+                nickname=sender_name,
+                speaker_kind=incoming.speaker_kind,
+            )
+        except Exception:
+            logger.debug("触发成员名刷新失败", exc_info=True)
     try:
-        await memory.append(
+        metadata = {}
+        if incoming is not None:
+            metadata = {
+                "speaker_kind": incoming.speaker_kind,
+                "mentions": (
+                    list(incoming.mentions) if incoming.mentions is not None else None
+                ),
+                "reply_to": incoming.reply_to,
+                "observed_at": incoming.observed_at,
+            }
+            if group_id is not None and incoming.images:
+                metadata["images"] = [{"type": ref.kind} for ref in incoming.images]
+        return await memory.append(
             thread_id=thread_id,
             group_id=group_id,
             sender_id=sender_id,
@@ -33,9 +59,11 @@ async def persist_user(  # noqa: PLR0913 —— 一行的完整列，拆开会�
             content=user_text,
             sender_name=sender_name,
             external_id=external_id,
+            **metadata,
         )
     except Exception:
         logger.exception("用户消息落库失败（不影响后续回复）")
+        return None
 
 
 async def persist_assistant(  # noqa: PLR0913 —— 一行的完整列，拆开会更难读
@@ -115,17 +143,21 @@ async def persist_turn(  # noqa: PLR0913 —— 一轮对话的完整字段
     schedule: Callable[[str], None] | None = None,
     external_id: str | None = None,
     tool_trace: list[Any] | None = None,
+    incoming: Incoming | None = None,
+    user_already_saved: bool = False,
 ) -> None:
     """落库一轮完整对话；失败只记日志，不影响已经生成的回复。"""
-    await persist_user(
-        memory,
-        thread_id=thread_id,
-        group_id=group_id,
-        sender_id=sender_id,
-        sender_name=sender_name,
-        user_text=user_text,
-        external_id=external_id,
-    )
+    if not user_already_saved:
+        await persist_user(
+            memory,
+            thread_id=thread_id,
+            group_id=group_id,
+            sender_id=sender_id,
+            sender_name=sender_name,
+            user_text=user_text,
+            external_id=external_id,
+            incoming=incoming,
+        )
     await persist_assistant(
         memory,
         thread_id=thread_id,

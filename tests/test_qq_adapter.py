@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from qq_bot.platform.qqbot.incoming import (
     QQ_CAPS,
@@ -203,6 +204,17 @@ def test_mention_segment_with_is_bot_is_trigger() -> None:
         FakeSeg("mention_user", {"user_id": "bot-openid", "is_bot": True})
     ]
     assert mentions_me(event) is True
+
+
+def test_other_bot_mention_keeps_actual_identity() -> None:
+    event = FakeEvent(
+        group_openid="g",
+        message=[FakeSeg("mention_user", {"user_id": "other-bot", "is_bot": True})],
+    )
+    event.__type__ = "GROUP_MESSAGE_CREATE"
+    event.mentions = [SimpleNamespace(is_you=False, member_openid="other-bot")]
+    assert not is_group_trigger(event)
+    assert from_event(event, reply=FakeReply()).mentions == ("other-bot",)
 
 
 class FakeAttachment:

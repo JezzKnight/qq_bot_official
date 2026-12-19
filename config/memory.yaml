@@ -15,6 +15,18 @@ compression:
   model: deepseek-v41-flash   # 引用 model.yaml 中的模型名（低成本）
   full_rebuild_every: 10     # 每 N 次增量做一次全量重建
 
+profiles:
+  observation_min_messages: 3
+  observation_min_batches: 2
+  observation_min_days: 2
+  observed_deprioritize_days: 90
+  observed_stale_days: 180
+  injection_max_tokens: 1000
+  current_communication_limit: 6
+  current_topic_limit: 4
+  mentioned_limit: 3
+  summary_profile_limit: 14
+
 retention:
   raw_days: 30           # L1 原文保留天数
   summary_days: 365      # L2 摘要保留天数

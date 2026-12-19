@@ -17,6 +17,7 @@ from qq_bot.ai import usage_context
 from qq_bot.ai.types import ChatMessage
 from qq_bot.chat import quote
 from qq_bot.chat.conversation import manager as conversation_manager
+from qq_bot.chat.group_context import build_group_payload, pack_group_payload
 from qq_bot.chat.persist import persist_turn, persist_user
 from qq_bot.chat.prompt import SystemPromptParts, build_system_prompt
 from qq_bot.chat.query_mode import is_query_question
@@ -29,7 +30,6 @@ from qq_bot.chat.video_background import (
 )
 from qq_bot.media.download import download_image
 from qq_bot.memory.assembler import ContextParts, build_context, trim_messages
-from qq_bot.memory.members import members_xml
 from qq_bot.memory.memory_config import get_memory_config
 from qq_bot.memory.naming import escape_for_prompt, rewrite_names
 from qq_bot.platform.reply import send_reply_chunks, split_for_reply
@@ -42,7 +42,6 @@ from qq_bot.services.client_factory import (
     get_model_params,
 )
 from qq_bot.services.dynamic_injection import (
-    build_memory_injection,
     build_private_injection,
 )
 from qq_bot.services.memory_compress import schedule_compress
@@ -60,6 +59,7 @@ from qq_bot.tools import (
     current_videos,
     get_tools_schema,
 )
+from qq_bot.tools.context import current_source_message_id
 from qq_bot.tools.search_tool import retry_search
 from qq_bot.video.config import get_video_config
 
@@ -129,7 +129,6 @@ async def _reply_video_ack(reply: Any) -> None:
             logger.exception("视频处理提示发送失败，后台任务继续")
 
 
-
 def _annotate_history(
     history: list[ChatMessage],
 ) -> tuple[list[ChatMessage], dict[str, str]]:
@@ -191,6 +190,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     current_sender_name.set(sender_name)
     current_pending_sticker.set(None)
     current_videos.set([])
+    current_source_message_id.set(None)
     usage_context.reset()
 
     session_id = f"group_{gid}" if is_group else f"user_{uid}"
@@ -211,6 +211,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             group_id=gid,
             config=get_memory_config(),
             exclude_external_id=incoming.message_id,
+            before=incoming.observed_at if is_group else None,
         )
 
     system_part = prompt_service.get_system_prompt()
@@ -219,21 +220,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         mode_part = prompt_service.get_query_prompt()
         logger.info("TURN query mode uid=%s", uid)
     if is_group:
-        member_info = await members_xml(memory, gid) if memory is not None else None
-        if not member_info:
-            member_info = "暂无群成员信息"
-        group_part = prompt_service.get_group_prompt(member_info=member_info)
+        group_part = prompt_service.get_group_prompt()
         memory_prompt = None
-        if config.memory_injection_enabled:
-            try:
-                memory_prompt, _ = await build_memory_injection(
-                    gid,
-                    uid,
-                    incoming.text,
-                    glossary_enabled=config.glossary_enabled,
-                )
-            except Exception as exc:  # noqa: BLE001 —— 注入失败只降级
-                logger.warning("动态记忆注入失败，降级为不注入: %s", type(exc).__name__)
     else:
         group_part = f"你当前正在与 {sender_name} 私聊。"
         memory_prompt = None
@@ -253,13 +241,15 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             sticker=sticker_catalog,
             summary=(
                 f"## 群聊摘要（更早的对话）\n{parts.summary}"
-                if parts.summary
+                if parts.summary and not is_group
                 else ""
             ),
             speaker=(
                 f'当前发言人: uid="{uid}", name="{sender_name}"'
                 + (f"\n{incoming.hint}" if incoming.hint else "")
-            ),
+            )
+            if not is_group
+            else "",
             memory=(
                 f"以下是本轮对话动态注入的长期记忆：\n{memory_prompt}"
                 if memory_prompt
@@ -268,7 +258,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             records=(
                 "## 系统台账（你自己查过的记录；不要复述，也不要模仿这个格式）\n"
                 f"{parts.notes}"
-                if parts.notes
+                if parts.notes and not is_group
                 else ""
             ),
             time=f"当前对话发生的时间为{now} (UTC+8)，以此时间为准",
@@ -277,10 +267,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
 
     history = parts.as_history()
     quote_targets: dict[str, str] = {}
-    if is_group:
-        history, quote_targets = _annotate_history(history)
     messages = [ChatMessage(role="system", content=final_prompt)]
-    messages.extend(history)
+    if not is_group:
+        messages.extend(history)
 
     images = await _download_images(incoming)
     current_images.set(images)
@@ -293,13 +282,37 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     current_call = await memory.preferred_name(uid) if memory is not None else None
     call_attr = f' call="{escape_for_prompt(current_call)}"' if current_call else ""
     identity_tag = f'<user identity id="{uid}" name="{sender_name}"{call_attr}/>'
-    user_content = f"{identity_tag}\n{incoming.text}"
+    user_text = incoming.text if is_group else f"{identity_tag}\n{incoming.text}"
+    user_content = user_text
+    group_payload = None
     if video_refs:
         user_content += (
             "\n[用户发送了视频或视频链接；需要理解视频内容时调用 watch_video 工具]"
         )
     elif raw_video_refs:
         user_content += "\n[用户发送了视频，但视频理解功能未开启，无法解析视频内容]"
+    if is_group:
+        group_payload, quote_targets = await build_group_payload(
+            memory,
+            incoming,
+            parts,
+            preferred_name=current_call,
+            memory_enabled=config.memory_injection_enabled,
+            glossary_enabled=config.glossary_enabled,
+        )
+        if video_refs:
+            group_payload["trigger"]["media_hint"] = (
+                "需要理解视频内容时调用 watch_video 工具"
+            )
+        elif raw_video_refs:
+            group_payload["trigger"]["media_hint"] = "视频理解未开启，无法解析视频内容"
+        user_content = pack_group_payload(
+            group_payload, final_prompt, config.max_context_tokens
+        )
+        visible = {row["id"] for row in group_payload["recent_messages"]}
+        quote_targets = {
+            ref: mid for ref, mid in quote_targets.items() if ref in visible
+        }
 
     if video_refs and video_cfg.background_enabled:
         # 视频分析不占用主 turn：先落用户消息、发 ack，再把分析交给后台任务。
@@ -311,8 +324,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                 group_id=gid,
                 sender_id=uid,
                 sender_name=sender_name,
-                user_text=f"{identity_tag}\n{incoming.text}",
+                user_text=user_text,
                 external_id=incoming.message_id,
+                incoming=incoming,
             )
             question = incoming.text.strip() or "请总结这个视频的内容"
             start_video_job(
@@ -322,7 +336,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                     group_id=gid,
                     sender_id=uid,
                     sender_name=sender_name,
-                    user_text=f"{identity_tag}\n{incoming.text}",
+                    user_text=user_text,
                     question=question,
                     source=video_refs[0],
                     system_prompt=final_prompt,
@@ -334,6 +348,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                     memory=memory,
                     schedule=_compression_scheduler(incoming),
                     typing_delay=getattr(config, "reply_typing_delay", True),
+                    group_payload=group_payload,
                 )
             )
         return ""
@@ -342,11 +357,32 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         ChatMessage(
             role="user",
             content=user_content,
-            sender_name=sender_name,
+            sender_name=sender_name if not is_group else None,
             images=images or None,
         )
     )
     messages = trim_messages(messages, config.max_context_tokens)
+
+    # 先保存当前用户发言，使本轮的个人记忆工具能够关联可验证的源消息。
+    saved_id = await persist_user(
+        memory,
+        thread_id=thread_id,
+        group_id=gid,
+        sender_id=uid,
+        sender_name=sender_name,
+        user_text=user_text,
+        external_id=incoming.message_id,
+        incoming=incoming,
+    )
+    if isinstance(saved_id, int) and saved_id > 0:
+        current_source_message_id.set(saved_id)
+    elif saved_id == 0 and thread_id is not None and incoming.message_id:
+        try:
+            current_source_message_id.set(
+                await memory.message_id_for_external(thread_id, incoming.message_id)
+            )
+        except Exception:
+            logger.warning("无法回查当前消息的画像证据 ID", exc_info=True)
 
     tool_names = [
         "search",
@@ -579,7 +615,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         group_id=gid,
         sender_id=uid,
         sender_name=sender_name,
-        user_text=f"{identity_tag}\n{incoming.text}",
+        user_text=user_text,
         assistant_text=assistant_text,
         extra_assistant_text=None,
         tool_trace=None if model_failed else tool_trace,
@@ -588,6 +624,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         sticker=pending_sticker[0] if pending_sticker is not None else None,
         schedule=_compression_scheduler(incoming),
         external_id=incoming.message_id,
+        incoming=incoming,
+        user_already_saved=saved_id is not None,
     )
     logger.info("TURN persist done")
 

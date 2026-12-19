@@ -29,9 +29,7 @@ async def _user_memories(repo: PgRepository, uid: str, gid: str | None) -> list[
         group_id=gid,
         fresh_within_days=get_memory_config().retention.memory_stale_days,
     )
-    return [
-        r for r in rows if r["scope_kind"] == "user" and r["scope_id"] == uid
-    ]
+    return [r for r in rows if r["scope_kind"] == "user" and r["scope_id"] == uid]
 
 
 async def _glossary_block(
@@ -102,9 +100,7 @@ async def build_memory_injection(
         blocks.append(format_memory_block(header, pick_memories(self_rows)))
         injected.append(str(uid))
 
-    glossary = await _glossary_block(
-        repo, gid, user_input, enabled=glossary_enabled
-    )
+    glossary = await _glossary_block(repo, gid, user_input, enabled=glossary_enabled)
     if glossary:
         blocks.append(glossary)
 
@@ -129,7 +125,13 @@ async def build_private_injection(user_id: str) -> str | None:
     repo = await get_memory()
     if repo is None:
         return None
-    rows = await _user_memories(repo, uid, None)
-    if not rows:
+    from qq_bot.chat.group_context import load_profile_rows
+
+    rows = await load_profile_rows(repo, uid, None)
+    active = [row for row in rows if row.get("status") == "active"]
+    if not active:
         return None
-    return format_memory_block(f'## <user id="{uid}"/> 的个人记忆', pick_memories(rows))
+    return format_memory_block(
+        f'## <user id="{uid}"/> 的个人记忆',
+        [{"key": row["key"], "content": str(row["value"])} for row in active[:12]],
+    )

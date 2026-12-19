@@ -47,11 +47,26 @@ class RetentionConfig:
 
 
 @dataclass(frozen=True)
+class ProfileConfig:
+    observation_min_messages: int = 3
+    observation_min_batches: int = 2
+    observation_min_days: int = 2
+    observed_deprioritize_days: int = 90
+    observed_stale_days: int = 180
+    injection_max_tokens: int = 1000
+    current_communication_limit: int = 6
+    current_topic_limit: int = 4
+    mentioned_limit: int = 3
+    summary_profile_limit: int = 14
+
+
+@dataclass(frozen=True)
 class MemoryConfig:
     backend: str = "postgres"
     short_term: ShortTermConfig = field(default_factory=ShortTermConfig)
     compression: CompressionConfig = field(default_factory=CompressionConfig)
     retention: RetentionConfig = field(default_factory=RetentionConfig)
+    profiles: ProfileConfig = field(default_factory=ProfileConfig)
 
     def connection_dsn(self) -> str:
         """返回 asyncpg 可用的 DSN（直接读 ``DATABASE_URL``）。"""
@@ -95,9 +110,26 @@ def load_memory_config(path: str | Path | None = None) -> MemoryConfig:
     short = data.get("short_term") or {}
     comp = data.get("compression") or {}
     retention = data.get("retention") or {}
+    profiles = data.get("profiles") or {}
     base = ShortTermConfig()
     comp_base = CompressionConfig()
     ret_base = RetentionConfig()
+    prof_base = ProfileConfig()
+    if not isinstance(profiles, dict):
+        msg = "memory.yaml 的 profiles 必须为映射"
+        raise MemoryConfigError(msg)
+    profile_values = {
+        key: _as_int(profiles, key, value) for key, value in vars(prof_base).items()
+    }
+    if any(value < 1 for value in profile_values.values()):
+        msg = "memory.yaml 的 profiles 配置值必须为正整数"
+        raise MemoryConfigError(msg)
+    if (
+        profile_values["observed_stale_days"]
+        < profile_values["observed_deprioritize_days"]
+    ):
+        msg = "画像停用天数不能小于降权天数"
+        raise MemoryConfigError(msg)
 
     return MemoryConfig(
         backend=backend,
@@ -121,6 +153,7 @@ def load_memory_config(path: str | Path | None = None) -> MemoryConfig:
                 retention, "memory_stale_days", ret_base.memory_stale_days
             ),
         ),
+        profiles=ProfileConfig(**profile_values),
     )
 
 

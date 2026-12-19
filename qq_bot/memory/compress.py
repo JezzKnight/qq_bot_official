@@ -12,14 +12,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .memory_config import get_memory_config
 from .token_est import estimate_tokens
 
 if TYPE_CHECKING:
     from .memory_config import MemoryConfig
     from .pg_repo import PgRepository
+    from .profiles import JointSummary
 
-# (已有摘要, 待压缩消息, 摘要 token 上限) -> 摘要正文
-SummaryFn = Callable[[str | None, list[dict], int], Awaitable[str]]
+SummaryFn = Callable[[str | None, list[dict]], Awaitable[str]]
+JointSummaryFn = Callable[["SummaryBatch"], Awaitable["JointSummary | None"]]
 
 _LOCK_NAMESPACE = "memory_compress"
 _IDENTITY_TAG = re.compile(r"<user identity[^>]*/>\s*")
@@ -33,6 +35,103 @@ class CompressOutcome:
     messages: int
     tokens: int
     rebuilt: bool = False
+    profile_updates: int = 0
+    rejected_profile_updates: int = 0
+
+
+@dataclass(frozen=True)
+class SummaryBatch:
+    group_id: str
+    batch_id: str
+    previous: str | None
+    previous_covers_to: int
+    covers_from: int
+    covers_to: int
+    profile_after: int
+    rebuilt: bool
+    messages: list[dict]
+    existing: list[dict]
+
+    def as_payload(self) -> dict:
+        participants: dict[str, dict] = {}
+        messages = []
+        aliases = {
+            row["external_id"]: f"m{row['id']}"
+            for row in self.messages
+            if row.get("external_id")
+        }
+        for row in self.messages:
+            uid = "self" if row["role"] == "assistant" else row.get("sender_id")
+            kind = (
+                "self"
+                if row["role"] == "assistant"
+                else row.get("speaker_kind", "unknown")
+            )
+            if uid:
+                participants[str(uid)] = {
+                    "id": str(uid),
+                    "name": row.get("sender_name")
+                    or ("大肥鱼" if uid == "self" else "群成员"),
+                    "kind": kind,
+                }
+            messages.append(
+                {
+                    "id": f"m{row['id']}",
+                    "sender_id": str(uid) if uid else None,
+                    "time": row.get("observed_at") or row.get("created_at"),
+                    "text": _IDENTITY_TAG.sub("", row.get("content") or "", count=1),
+                    "mentions": row.get("mentions"),
+                    "reply_to": aliases.get(row.get("reply_to")),
+                    "media": [
+                        item["type"]
+                        for item in row.get("images") or []
+                        if isinstance(item, dict) and isinstance(item.get("type"), str)
+                    ],
+                    "profile_evidence_eligible": (
+                        row["id"] > self.profile_after
+                        and row["role"] == "user"
+                        and kind == "human"
+                    ),
+                }
+            )
+        profiles: dict[str, list[dict]] = {}
+        for row in self.existing:
+            items = profiles.setdefault(str(row["user_id"]), [])
+            if len(items) >= get_memory_config().profiles.summary_profile_limit:
+                continue
+            item = {
+                key: row.get(key)
+                for key in (
+                    "category",
+                    "key",
+                    "value",
+                    "origin",
+                    "status",
+                    "group_id",
+                    "support_count",
+                    "independent_batch_count",
+                    "last_evidence_at",
+                )
+            }
+            item["attribute_id"] = row["id"]
+            items.append(item)
+        return {
+            "batch": {
+                "id": self.batch_id,
+                "group_id": self.group_id,
+                "covers_from": self.covers_from,
+                "covers_to": self.covers_to,
+                "profile_new_after": self.profile_after,
+                "mode": "rebuild" if self.rebuilt else "incremental",
+            },
+            "previous_summary": {
+                "text": self.previous,
+                "covers_to": self.previous_covers_to,
+            },
+            "participants": list(participants.values()),
+            "previous_profiles": profiles,
+            "messages": messages,
+        }
 
 
 def format_transcript(messages: list[dict]) -> str:
@@ -54,7 +153,8 @@ async def compress_if_needed(
     *,
     group_id: str,
     config: MemoryConfig,
-    summarize: SummaryFn,
+    summarize: SummaryFn | None = None,
+    summarize_joint: JointSummaryFn | None = None,
 ) -> CompressOutcome | None:
     """按轮次触发压缩；未达阈值/无待压内容/拿不到锁时返回 None。"""
     last_covered = await repo.latest_covers_to(group_id)
@@ -84,6 +184,7 @@ async def compress_if_needed(
                 cutoff=cutoff,
                 config=config,
                 summarize=summarize,
+                summarize_joint=summarize_joint,
             )
         finally:
             await conn.fetchval(
@@ -93,13 +194,14 @@ async def compress_if_needed(
             )
 
 
-async def _compress_locked(
+async def _compress_locked(  # noqa: PLR0913 -- 摘要模型入口和覆盖窗口各自独立
     repo: PgRepository,
     *,
     group_id: str,
     cutoff: int,
     config: MemoryConfig,
-    summarize: SummaryFn,
+    summarize: SummaryFn | None,
+    summarize_joint: JointSummaryFn | None,
 ) -> CompressOutcome | None:
     """持锁后的实际压缩：重读游标 → 取批次 → 摘要 → 幂等写入。"""
     last_covered = await repo.latest_covers_to(group_id)
@@ -122,9 +224,21 @@ async def _compress_locked(
     if not messages:
         return None
 
-    raw = await summarize(
-        previous, messages
-    )
+    if summarize_joint is not None:
+        return await _compress_joint(
+            repo,
+            group_id=group_id,
+            cutoff=cutoff,
+            last_covered=last_covered,
+            messages=messages,
+            previous=previous,
+            rebuilt=rebuilt,
+            summarize=summarize_joint,
+        )
+    if summarize is None:
+        msg = "未配置群摘要模型"
+        raise ValueError(msg)
+    raw = await summarize(previous, messages)
     content = raw.strip()
     if not content:
         return None
@@ -146,4 +260,82 @@ async def _compress_locked(
         messages=len(messages),
         tokens=estimate_tokens(content),
         rebuilt=rebuilt,
+    )
+
+
+async def _compress_joint(  # noqa: PLR0913 -- 摘要与画像有各自覆盖范围
+    repo: PgRepository,
+    *,
+    group_id: str,
+    cutoff: int,
+    last_covered: int,
+    messages: list[dict],
+    previous: str | None,
+    rebuilt: bool,
+    summarize: JointSummaryFn,
+) -> CompressOutcome | None:
+    profile_after = await repo.profile_progress(group_id)
+    # 重建可能只回看最后 300 条，但画像进度不能越过未读取的新消息。
+    if rebuilt or profile_after < last_covered:
+        new_rows = await repo.group_messages_between(group_id, profile_after, cutoff)
+        combined = {row["id"]: row for row in (*messages, *new_rows)}
+        messages = sorted(combined.values(), key=lambda row: row["id"])
+    covers_from = 1 if rebuilt else max(messages[0]["id"], last_covered + 1)
+    covers_to = messages[-1]["id"]
+    affected = sorted(
+        {
+            str(row["sender_id"])
+            for row in messages
+            if row["id"] > profile_after
+            and row["role"] == "user"
+            and row.get("speaker_kind") == "human"
+            and row.get("sender_id")
+        }
+    )
+    existing = []
+    for uid in affected:
+        existing.extend(
+            await repo.list_profile_attributes(
+                user_id=uid,
+                group_id=group_id,
+                include_inactive=True,
+            )
+        )
+    batch = SummaryBatch(
+        group_id=group_id,
+        batch_id=f"{group_id}:{last_covered + 1}-{covers_to}",
+        previous=previous,
+        previous_covers_to=last_covered,
+        covers_from=covers_from,
+        covers_to=covers_to,
+        profile_after=profile_after,
+        rebuilt=rebuilt,
+        messages=messages,
+        existing=existing,
+    )
+    result = await summarize(batch)
+    if result is None or not result.group_summary.strip():
+        return None
+    times = await repo.message_time_range(group_id, covers_from, covers_to)
+    applied = await repo.commit_joint_summary(
+        group_id=group_id,
+        expected_summary_to=last_covered,
+        profile_after=profile_after,
+        covers_from=covers_from,
+        covers_to=covers_to,
+        result=result,
+        batch_id=batch.batch_id,
+        covers_from_at=times[0] if times else None,
+        covers_to_at=times[1] if times else None,
+    )
+    if applied is None:
+        return None
+    return CompressOutcome(
+        covers_from=covers_from,
+        covers_to=covers_to,
+        messages=len(messages),
+        tokens=estimate_tokens(result.group_summary),
+        rebuilt=rebuilt,
+        profile_updates=applied,
+        rejected_profile_updates=result.rejected_count,
     )

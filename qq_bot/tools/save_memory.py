@@ -2,9 +2,10 @@
 """长期记忆保存工具：AI 将当前用户/群的稳定信息写入 memories 表（L3）。"""
 
 from qq_bot.memory.naming import normalize
+from qq_bot.memory.profiles import memory_category
 from qq_bot.services.memory_writing import get_memory
 
-from .context import current_scope
+from .context import current_scope, current_source_message_id
 from .registry import register_tool
 
 
@@ -13,7 +14,7 @@ from .registry import register_tool
     description=(
         "将值得长期保留的信息保存为长期记忆（个人记忆或群公共记忆）。\n\n"
         "## 何时调用\n"
-        "1. 用户告知了新的个人事实、偏好或长期特征\n"
+        "1. 当前发言人明确告知了新的长期个人事实或偏好（观察得到的交流习惯由群摘要更新画像）\n"
         "2. 用户的偏好发生了变化，需要更新已有记忆\n"
         "3. 对话中出现了值得跨会话保留的稳定信息（人物长期特征、群内梗文化、群约定等）\n\n"
         "## scope 选择（群聊时必判，先定范围再保存）\n"
@@ -38,29 +39,32 @@ from .registry import register_tool
         "properties": {
             "key": {
                 "type": "string",
-                "description": "唯一标识（短横线连接）。更新已有记忆时使用相同 key，新建时创建新 key。如 'prefers-short-reply'"
+                "description": "唯一标识（短横线连接）。更新已有记忆时使用相同 key，新建时创建新 key。如 'prefers-short-reply'",
             },
             "mem_type": {
                 "type": "string",
                 "enum": ["fact", "preference", "knowledge", "note"],
-                "description": "记忆类型"
+                "description": "记忆类型",
             },
             "content": {
                 "type": "string",
-                "description": "记忆正文（第三人称、稳定客观）。如要删除此记忆，填空字符串。"
+                "description": "记忆正文（第三人称、稳定客观）。如要删除此记忆，填空字符串。",
             },
             "scope": {
                 "type": "string",
                 "enum": ["personal", "group"],
                 "description": "记忆归属（默认 personal）。"
-                                "personal=只关于当前发言者本人的事实/偏好，绑定该成员；"
-                                "group=影响 bot 在群内对所有成员行为的约定（回复格式、群规、群通用梗），绑定整个群。"
-                                "测试：该信息成立后 bot 是否应对群里其他成员也照样执行？是→group；仅对该成员→personal。"
-            }
+                "personal=只关于当前发言者本人的事实/偏好，绑定该成员；"
+                "group=影响 bot 在群内对所有成员行为的约定（回复格式、群规、群通用梗），绑定整个群。"
+                "测试：该信息成立后 bot 是否应对群里其他成员也照样执行？是→group；仅对该成员→personal。",
+            },
         },
-        "required": ["key", "mem_type", "content"]},
+        "required": ["key", "mem_type", "content"],
+    },
 )
-async def save_memory(key: str, mem_type: str, content: str, scope: str = "personal") -> str:
+async def save_memory(
+    key: str, mem_type: str, content: str, scope: str = "personal"
+) -> str:
     """储存长期记忆（scope 字符串 → (user, uid) / (group, gid) 的映射集中在这里）"""
     raw = current_scope.get() or ""
     parts = raw.split("/")
@@ -78,17 +82,34 @@ async def save_memory(key: str, mem_type: str, content: str, scope: str = "perso
         return "记忆库暂时不可用，未保存"
 
     clean_key = normalize(key).replace(" ", "-") or "未命名"
-    action = await repo.upsert_memory(
-        scope_kind=scope_kind,
-        scope_id=scope_id,
-        key=clean_key,
-        content=content,
-        mem_type=mem_type,
-    )
+    source_id = current_source_message_id.get()
+    action = "missing_source"
+    if scope_kind == "user" and source_id is not None:
+        action = await repo.save_explicit_profile(
+            user_id=scope_id,
+            group_id=parts[1] if raw.startswith("groups/") else None,
+            key=clean_key,
+            category=memory_category(clean_key, content, mem_type),
+            value=content,
+            source_message_id=source_id,
+        )
+    # 兼容旧记忆及无法关联原始消息的调用者，撤回时同步删除同键旧记忆。
+    if action in {"missing_source", "missing", "deleted"}:
+        legacy_action = await repo.upsert_memory(
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            key=clean_key,
+            content=content,
+            mem_type=mem_type,
+            source_message_id=source_id,
+        )
+        if action != "deleted":
+            action = legacy_action
     labels = {
         "created": "已新增记忆",
         "updated": "已更新记忆",
         "deleted": "已删除记忆",
         "missing": "记忆不存在",
+        "unchanged": "画像未重复登记",
     }
     return f"{labels[action]}：{clean_key}"

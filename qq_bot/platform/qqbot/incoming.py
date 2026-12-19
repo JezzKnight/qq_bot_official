@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from typing import Any
 
 from qq_bot.platform.ports import Incoming, MediaRef, PlatformCaps, ReplyTarget
@@ -33,9 +34,9 @@ def mentions_me(event: Any) -> bool:
     全量消息模式下，@ 消息也会以 GROUP_MESSAGE_CREATE 到达，平台把 @ 放在
     event.mentions 里（is_you=True），而不是单独的 GROUP_AT_MESSAGE_CREATE。
     """
-    for mention in getattr(event, "mentions", None) or []:
-        if getattr(mention, "is_you", False):
-            return True
+    mentions = getattr(event, "mentions", None)
+    if mentions is not None:
+        return any(getattr(mention, "is_you", False) for mention in mentions)
     try:
         message = event.get_message()
     except Exception:  # noqa: BLE001 —— 没有消息体时按未 @ 处理
@@ -56,6 +57,28 @@ def is_group_trigger(event: Any) -> bool:
 def _display_name(author: Any, user_key: str) -> str:
     name = getattr(author, "username", None) if author is not None else None
     return name or f"用户{user_key[-6:]}"
+
+
+def _mention_keys(event: Any, segments: list[Any]) -> tuple[str, ...]:
+    """保留平台实际提供的 @ 对象，当前 Bot 统一使用 self。"""
+    keys: list[str] = []
+    mentions = getattr(event, "mentions", None)
+    for mention in mentions or []:
+        member_id = getattr(mention, "member_openid", None)
+        if getattr(mention, "is_you", False):
+            keys.append("self")
+        elif member_id:
+            keys.append(str(member_id))
+    for segment in segments if mentions is None else []:
+        if segment.type in {"mention_user", "mention", "at"}:
+            data = segment.data or {}
+            if data.get("is_you") or data.get("is_bot"):
+                keys.append("self")
+            elif uid := data.get("user_id") or data.get("qq"):
+                keys.append(str(uid))
+    if is_group_trigger(event):
+        keys.append("self")
+    return tuple(dict.fromkeys(keys))
 
 
 def _quoted_prefix(event: Any) -> str:
@@ -179,4 +202,8 @@ def from_event(event: Any, *, reply: ReplyTarget) -> Incoming:
         message_id=str(getattr(event, "id", "")),
         reply=reply,
         caps=QQ_CAPS,
+        speaker_kind="bot" if getattr(author, "bot", False) else "human",
+        mentions=_mention_keys(event, segments) if group_openid else None,
+        reply_to=str(quoted.id) if getattr(quoted, "id", None) else None,
+        observed_at=datetime.now(UTC),
     )

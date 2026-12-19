@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 
 
 class ModelRequestError(RuntimeError):
@@ -9,6 +10,7 @@ class ModelRequestError(RuntimeError):
 class ImageData:
     data: bytes
     mine_type: str
+
 
 @dataclass
 class ChatMessage:
@@ -25,6 +27,11 @@ class ChatMessage:
     images: list[ImageData] | None = None
     # 媒体 URL（视频/图片）：直接透传给 OpenAI 兼容模型的 image_url.url（不下载）
     media_urls: list[str] | None = None
+    speaker_kind: str = "unknown"
+    mentions: list[str] | None = None
+    reply_to: str | None = None
+    observed_at: datetime | None = None
+    media_types: list[str] | None = None  # 已入库附件的类型，不含文件内容或下载地址
 
 
 @dataclass

@@ -2,7 +2,7 @@
 
 设计：
 - 群聊只保留**一个**对话记录窗口：同群最近 N 条（跨线程、按时间升序），不再区分
-  「本人线程」和「群窗口」；每条的说话人由 ``<user identity>`` 标签区分。
+  「本人线程」和「群窗口」；回复层将说话人、原文和关系字段组织成 JSON。
 - 私聊仍用个人线程窗口（私聊只有一个线程）。
 - 群摘要由代码拼上「覆盖时间段」与「仅供参考」提醒，避免模型把旧摘要当成刚发生的事。
 """
@@ -98,13 +98,14 @@ def format_summary(row: dict) -> str:
     return f"{header}\n{content}\n\n{SUMMARY_HINT}"
 
 
-async def build_context(
+async def build_context(  # noqa: PLR0913 -- 上下文窗口、时间和触发消息均有独立含义
     repo: PgRepository,
     *,
     thread_id: int,
     group_id: str | None,
     config: MemoryConfig,
     exclude_external_id: str | None = None,
+    before: datetime | None = None,
 ) -> ContextParts:
     parts = ContextParts()
     if group_id is None:
@@ -120,19 +121,31 @@ async def build_context(
         parts.stats = {"conversation": len(parts.conversation)}
         return parts
 
-    rows = await repo.recent_group_messages(
+    rows = await repo.recent_group_visible_messages(
+        group_id,
+        config.short_term.conversation_window,
+        before=before,
+        exclude_external_id=exclude_external_id,
+    )
+    recent = await repo.recent_group_messages(
         group_id, config.short_term.conversation_window
     )
-    if exclude_external_id:
-        rows = [m for m in rows if m.external_id != exclude_external_id]
-    note_rows = [m for m in rows if _is_note(m.content)]
-    rows = [m for m in rows if not _is_note(m.content)]
+    note_rows = [
+        m
+        for m in recent
+        if _is_note(m.content)
+        and (before is None or m.observed_at is None or m.observed_at < before)
+    ]
     parts.notes = "\n\n".join(
         (m.content or "").strip() for m in note_rows[-_MAX_NOTES:]
     )
-    parts.conversation = repair_tool_pairs(rows)
+    parts.conversation = rows
     summary_row = await repo.latest_summary_row(group_id)
-    if summary_row:
+    if summary_row and (
+        before is None
+        or summary_row.get("covers_to_at") is None
+        or summary_row["covers_to_at"] < before
+    ):
         parts.summary = format_summary(summary_row)
     parts.stats = {
         "conversation": len(parts.conversation),

@@ -17,6 +17,8 @@ import asyncpg
 
 from qq_bot.ai.types import ChatMessage
 
+from . import profile_repository
+from .profiles import JointSummary, ProfileUpdate
 from .token_est import estimate_tokens
 
 # 失败轮次无正文，只用 assistant 记录实际用量；旧版错误文本也不作为对话读取。
@@ -29,6 +31,15 @@ _DIALOGUE_ROW = """(
         )
     )
 )"""
+
+_VISIBLE_DIALOGUE_ROW = f"""({_DIALOGUE_ROW} AND (
+    role = 'user' OR (
+        role = 'assistant' AND tool_calls IS NULL
+        AND coalesce(content, '') <> ''
+        AND content NOT LIKE '[检索记录]%'
+        AND content NOT LIKE '[视频分析记录%'
+    )
+))"""
 
 
 async def _init_conn(conn: asyncpg.Connection) -> None:
@@ -94,6 +105,10 @@ class PgRepository:
         llm_calls: int = 0,
         model: str | None = None,
         external_id: str | None = None,
+        speaker_kind: str | None = None,
+        mentions: list[str] | None = None,
+        reply_to: str | None = None,
+        observed_at: datetime | None = None,
     ) -> int:
         row = await self.pool.fetchrow(
             """
@@ -101,9 +116,9 @@ class PgRepository:
                 (thread_id, group_id, sender_id, sender_name, role, content,
                  tool_calls, tool_call_id, images,
                  prompt_tokens, completion_tokens, cached_tokens, llm_calls, model,
-                 external_id)
+                 external_id, speaker_kind, mentions, reply_to, observed_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-                    $10, $11, $12, $13, $14, $15)
+                    $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
             ON CONFLICT (thread_id, external_id) WHERE external_id IS NOT NULL
             DO NOTHING
             RETURNING id
@@ -123,6 +138,10 @@ class PgRepository:
             llm_calls,
             model,
             external_id,
+            speaker_kind or {"user": "human", "assistant": "self"}.get(role, "unknown"),
+            mentions,
+            reply_to,
+            observed_at,
         )
         return int(row["id"]) if row is not None else 0
 
@@ -131,7 +150,8 @@ class PgRepository:
         rows = await self.pool.fetch(
             f"""
             SELECT role, sender_name, sender_id, content,
-                   tool_call_id, tool_calls, external_id
+                   tool_call_id, tool_calls, external_id, speaker_kind, mentions,
+                   reply_to, coalesce(observed_at, created_at) AS observed_at
               FROM messages WHERE thread_id = $1 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $2
             """,
@@ -147,7 +167,8 @@ class PgRepository:
         rows = await self.pool.fetch(
             f"""
             SELECT role, sender_name, sender_id, content,
-                   tool_call_id, tool_calls, external_id
+                   tool_call_id, tool_calls, external_id, speaker_kind, mentions,
+                   reply_to, coalesce(observed_at, created_at) AS observed_at
               FROM messages
              WHERE group_id = $1 AND thread_id <> $2 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $3
@@ -165,7 +186,8 @@ class PgRepository:
         rows = await self.pool.fetch(
             f"""
             SELECT role, sender_name, sender_id, content,
-                   tool_call_id, tool_calls, external_id
+                   tool_call_id, tool_calls, external_id, speaker_kind, mentions,
+                   reply_to, coalesce(observed_at, created_at) AS observed_at
               FROM messages
              WHERE group_id = $1 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $2
@@ -174,6 +196,42 @@ class PgRepository:
             limit,
         )
         return [self._to_message(r) for r in reversed(rows)]
+
+    async def recent_group_visible_messages(
+        self,
+        group_id: str,
+        limit: int = 30,
+        *,
+        before: datetime | None = None,
+        exclude_external_id: str | None = None,
+    ) -> list[ChatMessage]:
+        """群内可见记录，按观察时间截断并保留原始顺序。"""
+        rows = await self.pool.fetch(
+            f"""
+            SELECT role, sender_name, sender_id, content, tool_call_id, tool_calls,
+                   external_id, speaker_kind, mentions, reply_to, images,
+                   coalesce(observed_at, created_at) AS observed_at
+              FROM messages
+             WHERE group_id = $1 AND {_VISIBLE_DIALOGUE_ROW}
+               AND ($3::timestamptz IS NULL OR coalesce(observed_at,created_at) < $3)
+               AND ($4::text IS NULL OR external_id IS DISTINCT FROM $4)
+             ORDER BY coalesce(observed_at,created_at) DESC, id DESC LIMIT $2
+            """,
+            group_id,
+            limit,
+            before,
+            exclude_external_id,
+        )
+        return [self._to_message(r) for r in reversed(rows)]
+
+    async def message_id_for_external(
+        self, thread_id: int, external_id: str
+    ) -> int | None:
+        return await self.pool.fetchval(
+            "SELECT id FROM messages WHERE thread_id=$1 AND external_id=$2",
+            thread_id,
+            external_id,
+        )
 
     async def clear_thread(self, thread_id: int) -> int:
         """清空线程消息，返回删除行数。"""
@@ -301,6 +359,7 @@ class PgRepository:
             """
             SELECT count(*) FROM messages
              WHERE group_id = $1 AND id > $2 AND role = 'user'
+               AND speaker_kind <> 'bot'
             """,
             group_id,
             after_id,
@@ -312,7 +371,7 @@ class PgRepository:
         value = await self.pool.fetchval(
             f"""
             SELECT min(id) FROM (
-                SELECT id FROM messages WHERE group_id = $1 AND {_DIALOGUE_ROW}
+                SELECT id FROM messages WHERE group_id = $1 AND {_VISIBLE_DIALOGUE_ROW}
                  ORDER BY id DESC LIMIT $2
             ) AS window_ids
             """,
@@ -326,9 +385,11 @@ class PgRepository:
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             f"""
-            SELECT id, sender_name, role, content
+            SELECT id, sender_id, sender_name, role, content, speaker_kind, mentions,
+                   reply_to, external_id, created_at, images,
+                   coalesce(observed_at, created_at) AS observed_at
               FROM messages
-             WHERE group_id = $1 AND id > $2 AND id < $3 AND {_DIALOGUE_ROW}
+             WHERE group_id = $1 AND id > $2 AND id < $3 AND {_VISIBLE_DIALOGUE_ROW}
              ORDER BY id ASC
             """,
             group_id,
@@ -349,9 +410,11 @@ class PgRepository:
         """全量重建用：取 cutoff 之前最近 limit 条，按时间正序返回。"""
         rows = await self.pool.fetch(
             f"""
-            SELECT id, sender_name, role, content
+            SELECT id, sender_id, sender_name, role, content, speaker_kind, mentions,
+                   reply_to, external_id, created_at, images,
+                   coalesce(observed_at, created_at) AS observed_at
               FROM messages
-             WHERE group_id = $1 AND id < $2 AND {_DIALOGUE_ROW}
+             WHERE group_id = $1 AND id < $2 AND {_VISIBLE_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $3
             """,
             group_id,
@@ -399,6 +462,171 @@ class PgRepository:
             covers_to_at,
         )
 
+    async def profile_progress(self, group_id: str) -> int:
+        value = await self.pool.fetchval(
+            "SELECT profile_covers_to FROM group_profile_progress WHERE group_id=$1",
+            group_id,
+        )
+        return (
+            int(value) if value is not None else await self.latest_covers_to(group_id)
+        )
+
+    async def list_profile_attributes(
+        self,
+        *,
+        user_id: str,
+        group_id: str | None,
+        include_inactive: bool = False,
+    ) -> list[dict[str, Any]]:
+        return await profile_repository.list_attributes(
+            self.pool,
+            user_id=user_id,
+            group_id=group_id,
+            include_inactive=include_inactive,
+        )
+
+    async def commit_joint_summary(  # noqa: PLR0913 -- 摘要覆盖和画像覆盖分别校验
+        self,
+        *,
+        group_id: str,
+        expected_summary_to: int,
+        profile_after: int,
+        covers_from: int,
+        covers_to: int,
+        result: JointSummary,
+        batch_id: str,
+        covers_from_at: datetime | None = None,
+        covers_to_at: datetime | None = None,
+    ) -> int | None:
+        """摘要、画像证据和游标一次提交；冲突时返回 None，不覆盖其他批次。"""
+        async with self.pool.acquire() as conn, conn.transaction():
+            latest = int(
+                await conn.fetchval(
+                    "SELECT max(covers_to) FROM group_summaries WHERE group_id=$1",
+                    group_id,
+                )
+                or 0
+            )
+            progress = await conn.fetchval(
+                "SELECT profile_covers_to FROM group_profile_progress "
+                "WHERE group_id=$1 FOR UPDATE",
+                group_id,
+            )
+            if (
+                latest != expected_summary_to
+                or int(progress if progress is not None else latest) != profile_after
+            ):
+                return None
+            inserted = await conn.fetchval(
+                """
+                INSERT INTO group_summaries
+                    (group_id,content,covers_from,covers_to,token_est,covers_from_at,covers_to_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)
+                ON CONFLICT (group_id,covers_to) DO NOTHING RETURNING id
+                """,
+                group_id,
+                result.group_summary,
+                covers_from,
+                covers_to,
+                estimate_tokens(result.group_summary),
+                covers_from_at,
+                covers_to_at,
+            )
+            if inserted is None:
+                return None
+            for uid in sorted({update.user_id for update in result.profile_updates}):
+                await profile_repository.lock_user(conn, uid)
+            applied = 0
+            for update in result.profile_updates:
+                if any(
+                    mid <= profile_after or mid > covers_to
+                    for mid in update.evidence_ids
+                ):
+                    continue
+                applied += bool(
+                    await profile_repository.apply_update(
+                        conn,
+                        group_id=group_id,
+                        update=update,
+                        batch_id=batch_id,
+                    )
+                )
+            await conn.execute(
+                """
+                INSERT INTO group_profile_progress
+                    (group_id,profile_covers_to,last_batch_id)
+                VALUES ($1,$2,$3)
+                ON CONFLICT (group_id) DO UPDATE SET
+                    profile_covers_to=greatest(group_profile_progress.profile_covers_to,
+                                              EXCLUDED.profile_covers_to),
+                    last_batch_id=EXCLUDED.last_batch_id, updated_at=now()
+                """,
+                group_id,
+                covers_to,
+                batch_id,
+            )
+            return applied
+
+    async def save_explicit_profile(  # noqa: PLR0913 -- 本人声明与来源消息一起写入
+        self,
+        *,
+        user_id: str,
+        group_id: str | None,
+        key: str,
+        category: str,
+        value: str,
+        source_message_id: int,
+    ) -> str:
+        """现有个人记忆工具的明确声明，复用同一属性及证据更新逻辑。"""
+        async with self.pool.acquire() as conn, conn.transaction():
+            await profile_repository.lock_user(conn, user_id)
+            source_valid = await conn.fetchval(
+                """SELECT EXISTS(SELECT 1 FROM messages WHERE id=$1 AND sender_id=$2
+                   AND group_id IS NOT DISTINCT FROM $3::text AND role='user'
+                   AND speaker_kind='human')""",
+                source_message_id,
+                user_id,
+                group_id,
+            )
+            if not source_valid:
+                return "missing_source"
+            existing = await conn.fetchrow(
+                """
+                SELECT id,value,category FROM user_profile_attributes
+                 WHERE user_id=$1 AND (group_id IS NULL OR group_id=$3) AND key=$2
+                   AND status IN ('active','candidate','inactive')
+                 ORDER BY (status='active') DESC,(group_id IS NOT NULL) DESC,id DESC
+                 LIMIT 1
+                """,
+                user_id,
+                key,
+                group_id,
+            )
+            if not value.strip() and existing is None:
+                return "missing"
+            update = ProfileUpdate(
+                user_id=user_id,
+                category=existing["category"] if existing is not None else category,
+                key=key,
+                value=value if value.strip() else existing["value"],
+                origin="explicit",
+                operation="support" if value.strip() else "withdraw",
+                evidence_ids=(source_message_id,),
+                attribute_id=existing["id"] if existing is not None else None,
+            )
+            changed = await profile_repository.apply_update(
+                conn,
+                group_id=group_id,
+                update=update,
+                batch_id=f"direct:{source_message_id}",
+                global_scope=True,
+            )
+            if not changed:
+                return "unchanged"
+            if not value.strip():
+                return "deleted"
+            return "updated" if existing is not None else "created"
+
     # ── 身份 ──────────────────────────────────────────────
 
     async def upsert_members(
@@ -426,17 +654,23 @@ class PgRepository:
                 )
                 await conn.execute(
                     """
-                    INSERT INTO group_members (group_id, user_id, card, nickname)
-                    VALUES ($1, $2, $3, $4)
+                    INSERT INTO group_members
+                        (group_id, user_id, card, nickname, speaker_kind)
+                    VALUES ($1, $2, $3, $4, $5)
                     ON CONFLICT (group_id, user_id)
                     DO UPDATE SET card = EXCLUDED.card,
                                   nickname = EXCLUDED.nickname,
+                                  speaker_kind = CASE
+                                      WHEN EXCLUDED.speaker_kind = 'unknown'
+                                      THEN group_members.speaker_kind
+                                      ELSE EXCLUDED.speaker_kind END,
                                   updated_at = now()
                     """,
                     group_id,
                     uid,
                     card,
                     nickname,
+                    m.get("speaker_kind") or "unknown",
                 )
                 # 名片/昵称同步进 user_names，供"消息里提到某人"的解析使用；
                 # 改名片时先清旧行，避免历史名片被当成有效别名
@@ -477,6 +711,7 @@ class PgRepository:
             SELECT gm.user_id,
                    gm.card,
                    gm.nickname,
+                   gm.speaker_kind,
                    (SELECT un.name FROM user_names un
                      WHERE un.user_id = gm.user_id AND un.is_preferred
                      ORDER BY un.weight LIMIT 1) AS call
@@ -679,19 +914,38 @@ class PgRepository:
         return {key: int(value) for key, value in dict(row).items()}
 
     async def refresh_member_name(
-        self, *, group_id: str, user_id: str, card: str, nickname: str
+        self,
+        *,
+        group_id: str,
+        user_id: str,
+        card: str,
+        nickname: str,
+        speaker_kind: str = "unknown",
     ) -> bool:
         """群名片/昵称变化时增量更新（改名在每条消息上即时生效）。"""
         row = await self.pool.fetchrow(
-            "SELECT card, nickname FROM group_members "
+            "SELECT card, nickname, speaker_kind FROM group_members "
             " WHERE group_id = $1 AND user_id = $2",
             group_id,
             user_id,
         )
-        if row and (row["card"] or "") == card and (row["nickname"] or "") == nickname:
+        if (
+            row
+            and (row["card"] or "") == card
+            and (row["nickname"] or "") == nickname
+            and (speaker_kind == "unknown" or row["speaker_kind"] == speaker_kind)
+        ):
             return False
         await self.upsert_members(
-            group_id, [{"user_id": user_id, "card": card, "nickname": nickname}]
+            group_id,
+            [
+                {
+                    "user_id": user_id,
+                    "card": card,
+                    "nickname": nickname,
+                    "speaker_kind": speaker_kind,
+                }
+            ],
         )
         return True
 
@@ -930,4 +1184,14 @@ class PgRepository:
             tool_call_id=row["tool_call_id"],
             tool_calls=row["tool_calls"],
             external_id=row.get("external_id"),
+            speaker_kind=row.get("speaker_kind", "unknown"),
+            mentions=row.get("mentions"),
+            reply_to=row.get("reply_to"),
+            observed_at=row.get("observed_at"),
+            media_types=[
+                item["type"]
+                for item in row.get("images") or []
+                if isinstance(item, dict) and isinstance(item.get("type"), str)
+            ]
+            or None,
         )

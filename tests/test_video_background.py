@@ -92,6 +92,11 @@ def patched_turn(monkeypatch, repo):
     monkeypatch.setattr(turn_mod, "get_session_model", lambda _s, _d: "test-model")
     monkeypatch.setattr(turn_mod, "catalog_text", lambda: "")
     monkeypatch.setattr(
+        turn_mod,
+        "get_video_config",
+        lambda: SimpleNamespace(enabled=True, background_enabled=True),
+    )
+    monkeypatch.setattr(
         turn_mod, "build_private_injection", lambda _uid: _async_value("")
     )
     monkeypatch.setattr(turn_mod, "schedule_compress", lambda _gid: None)
@@ -225,11 +230,22 @@ async def test_background_reply_error_keeps_usage_without_assistant_text(monkeyp
     )
     reply = FakeReply()
     job = video_background.VideoJob(
-        incoming=_incoming(reply), thread_id=1, group_id=None,
-        sender_id="openid-12345", sender_name="测试用户", user_text="看看这个视频",
-        question="说说这个视频", source="https://example.com/video.mp4",
-        system_prompt="测试", history=[], model_name="test-model", temperature=0.7,
-        max_tokens=100, max_context_tokens=4000, memory=repo, schedule=None,
+        incoming=_incoming(reply),
+        thread_id=1,
+        group_id=None,
+        sender_id="openid-12345",
+        sender_name="测试用户",
+        user_text="看看这个视频",
+        question="说说这个视频",
+        source="https://example.com/video.mp4",
+        system_prompt="测试",
+        history=[],
+        model_name="test-model",
+        temperature=0.7,
+        max_tokens=100,
+        max_context_tokens=4000,
+        memory=repo,
+        schedule=None,
         typing_delay=False,
     )
     await video_background._run_video_job(job)
