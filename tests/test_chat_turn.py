@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from qq_bot.ai.types import ChatResponse
 from qq_bot.chat import turn as turn_mod
+from qq_bot.memory.assembler import ContextParts
 from qq_bot.platform.ports import Incoming, PlatformCaps
 from qq_bot.platform.qqbot.incoming import QQ_CAPS
 
@@ -42,7 +45,7 @@ class FakeClient:
 
     async def chat(self, **kwargs):  # noqa: ARG002
         self.calls += 1
-        return SimpleNamespace(
+        return ChatResponse(
             content=self.content,
             tool_calls=None,
             reasoning_content=None,
@@ -107,6 +110,57 @@ def _incoming(reply: FakeReply, *, group: str | None = None) -> Incoming:
     )
 
 
+@pytest.mark.parametrize("after_tool", [False, True])
+async def test_failed_turn_keeps_usage_and_user_without_error_dialogue(
+    monkeypatch, after_tool,
+) -> None:
+    repo = SimpleNamespace(
+        ensure_thread=AsyncMock(return_value=1),
+        preferred_name=AsyncMock(return_value=None),
+        append=AsyncMock(),
+    )
+    responses = []
+    if after_tool:
+        responses.append(ChatResponse(
+            tool_calls=[{"id": "call-test", "type": "function", "function": {
+                "name": "search", "arguments": '{"query":"测试"}'
+            }}],
+            prompt_tokens=10,
+            completion_tokens=3,
+        ))
+    responses.append(ChatResponse(error="messages[1].name unsupported"))
+    client = SimpleNamespace(chat=AsyncMock(side_effect=responses))
+    monkeypatch.setattr(turn_mod, "get_memory", AsyncMock(return_value=repo))
+    monkeypatch.setattr(
+        turn_mod, "get_client_for_model", AsyncMock(return_value=client)
+    )
+    monkeypatch.setattr(turn_mod, "get_session_model", lambda *_args: "test-model")
+    monkeypatch.setattr(
+        turn_mod, "build_context", AsyncMock(return_value=ContextParts())
+    )
+    monkeypatch.setattr(turn_mod, "members_xml", AsyncMock(return_value=None))
+    monkeypatch.setattr(turn_mod, "catalog_text", lambda: "")
+    monkeypatch.setattr(turn_mod, "schedule_compress", lambda *_args: None)
+    monkeypatch.setitem(
+        turn_mod.TOOLS["search"], "func", AsyncMock(return_value="测试结果")
+    )
+
+    reply = FakeReply()
+    body = await turn_mod.run_turn(
+        _incoming(reply, group="group-test"), config=_config()
+    )
+    assert not body
+    assert reply.finished
+    assert reply.sent == [("mention", f"openid-12345|{turn_mod.FALLBACK_TEXT}")]
+    rows = [call.kwargs for call in repo.append.await_args_list]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert "你好" in rows[0]["content"]
+    assert rows[1]["content"] is None
+    assert rows[1]["prompt_tokens"] == (10 if after_tool else 0)
+    assert rows[1]["completion_tokens"] == (3 if after_tool else 0)
+    assert rows[1]["llm_calls"] == (2 if after_tool else 1)
+
+
 async def test_private_turn_persists_and_replies(patched) -> None:  # noqa: ARG001
     reply = FakeReply()
     await turn_mod.run_turn(_incoming(reply), config=_config())
@@ -128,7 +182,7 @@ async def test_group_turn_mentions_sender(patched) -> None:  # noqa: ARG001
 class RetryClient:
     def __init__(self) -> None:
         self.responses = [
-            SimpleNamespace(
+            ChatResponse(
                 content=None,
                 tool_calls=[
                     {
@@ -145,7 +199,7 @@ class RetryClient:
                 cached_tokens=0,
                 completion_tokens=3,
             ),
-            SimpleNamespace(
+            ChatResponse(
                 content="没查到 2026 年 11 月的可靠资料",
                 tool_calls=None,
                 reasoning_content=None,
@@ -153,7 +207,7 @@ class RetryClient:
                 cached_tokens=0,
                 completion_tokens=3,
             ),
-            SimpleNamespace(
+            ChatResponse(
                 content="补查后的答案",
                 tool_calls=None,
                 reasoning_content=None,

@@ -2,15 +2,60 @@
 
 from __future__ import annotations
 
+import sqlite3
 from types import SimpleNamespace
 
 from qq_bot.chat.persist import persist_turn
+from qq_bot.memory.pg_repo import _DIALOGUE_ROW
 
 
 def _usage() -> SimpleNamespace:
     return SimpleNamespace(
         prompt_tokens=100, cached_tokens=40, completion_tokens=20, calls=2
     )
+
+
+def test_dialogue_filter_keeps_real_messages_and_excludes_failure_rows() -> None:
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE messages (role TEXT, content TEXT, tool_calls TEXT)"
+        )
+        connection.executemany("INSERT INTO messages VALUES (?, ?, ?)", [
+            ("user", "模型返回错误：用户引用错误消息", None),
+            ("assistant", "正常回复", None),
+            ("assistant", "模型返回错误：HTTP 400", None),
+            ("assistant", "AI暂时无法响应，请稍后重试", None),
+            ("assistant", "AI暂时无法响应", None),
+            ("assistant", None, None),
+            ("assistant", "", '[{"id":"c1"}]'),
+            ("tool", "工具结果", None),
+        ])
+        rows = connection.execute(
+            f"SELECT content FROM messages WHERE {_DIALOGUE_ROW}"
+        ).fetchall()
+    assert rows == [
+        ("模型返回错误：用户引用错误消息",), ("正常回复",), ("",), ("工具结果",)
+    ]
+
+
+async def test_failed_usage_row_is_excluded_from_postgres_history(repo) -> None:
+    group_id = "failure-group"
+    thread_id = await repo.ensure_thread("group_member", group_id, "failure-user")
+    await persist_turn(
+        repo, thread_id=thread_id, group_id=group_id,
+        sender_id="failure-user", sender_name="测试用户", user_text="你好",
+        assistant_text=None, usage=_usage(), model="test-model",
+    )
+    await repo.append(thread_id=thread_id, group_id=group_id, sender_id=None,
+                      role="assistant", content="模型返回错误：HTTP 400")
+    history = await repo.history(thread_id, 30)
+    assert [m.content for m in history] == ["你好"]
+    assert [m.content for m in await repo.recent_group_messages(group_id)] == ["你好"]
+    rows = await repo.group_messages_between(group_id, 0, 99999999)
+    assert [r["content"] for r in rows] == ["你好"]
+    assert await repo.pool.fetchval(
+        "SELECT sum(llm_calls) FROM messages WHERE thread_id=$1", thread_id
+    ) == 2
 
 
 async def test_persist_writes_user_and_assistant(repo) -> None:

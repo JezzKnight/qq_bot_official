@@ -9,7 +9,7 @@ from qq_bot.ai.model_gateway import ModelGateway
 from qq_bot.ai.model_registry import ModelParams, get_registry
 from qq_bot.ai.openai_client import OpenaiCompatClient
 
-# 全局网关：按 (base_url, api_key, timeout, connect_timeout) 维护连接池
+# 全局网关：按端点、密钥、超时及协议能力维护连接池
 _EMPTY_REGISTRY_MSG = "model.yaml 未配置任何可用模型"
 _gateway = ModelGateway()
 
@@ -51,6 +51,7 @@ async def get_client_for_model(model: str) -> OpenaiCompatClient:
         default_model=spec.provider_model,
         timeout=params.timeout,
         connect_timeout=params.connect_timeout,
+        supports_message_name=spec.supports_message_name,
     )
 
 

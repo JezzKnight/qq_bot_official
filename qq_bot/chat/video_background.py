@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from qq_bot.ai import usage_context
-from qq_bot.ai.types import ChatMessage
+from qq_bot.ai.types import ChatMessage, ModelRequestError
 from qq_bot.chat.persist import persist_assistant
 from qq_bot.chat.session_lock import group_session_key, session_lock
 from qq_bot.memory.assembler import trim_messages
@@ -97,6 +97,7 @@ async def _run_video_job(job: VideoJob) -> None:
     usage_context.reset()
     note = ""
     answer = ""
+    failed = False
     try:
         config = get_video_config()
         async with asyncio.timeout(config.job_timeout):
@@ -110,10 +111,15 @@ async def _run_video_job(job: VideoJob) -> None:
             answer = await _answer(job, note)
     except asyncio.CancelledError:
         raise
+    except ModelRequestError:
+        logger.exception("后台视频模型请求失败 thread=%s", job.thread_id)
+        answer = "模型暂时无法响应 稍后再试"
+        failed = True
     except Exception as exc:
         logger.exception("后台视频任务失败 thread=%s", job.thread_id)
         answer = f"视频没看成：{type(exc).__name__}"
         note = ""
+        failed = True
 
     try:
         await _send_answer(job, answer)
@@ -124,9 +130,9 @@ async def _run_video_job(job: VideoJob) -> None:
         job.memory,
         thread_id=job.thread_id,
         group_id=job.group_id,
-        assistant_text=answer,
+        assistant_text=None if failed else answer,
         extra_assistant_text=(
-            f"[视频分析记录，仅供后续对话参考]\n{note}" if note else None
+            f"[视频分析记录，仅供后续对话参考]\n{note}" if note and not failed else None
         ),
         usage=usage_context.snapshot(),
         model=job.model_name,
@@ -177,6 +183,9 @@ async def _answer(job: VideoJob, note: str) -> str:
         response.cached_tokens,
         response.completion_tokens,
     )
+    if response.error:
+        msg = "回复模型接口请求失败"
+        raise ModelRequestError(msg)
     content = (response.content or "").strip()
     return content or "视频看完了 但没整理出能说的内容"
 

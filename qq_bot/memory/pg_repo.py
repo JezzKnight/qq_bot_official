@@ -19,6 +19,17 @@ from qq_bot.ai.types import ChatMessage
 
 from .token_est import estimate_tokens
 
+# 失败轮次无正文，只用 assistant 记录实际用量；旧版错误文本也不作为对话读取。
+_DIALOGUE_ROW = """(
+    role <> 'assistant' OR (
+        (content IS NOT NULL OR tool_calls IS NOT NULL)
+        AND coalesce(content, '') NOT LIKE '模型返回错误：%'
+        AND coalesce(content, '') NOT IN (
+            'AI暂时无法响应，请稍后重试', 'AI暂时无法响应'
+        )
+    )
+)"""
+
 
 async def _init_conn(conn: asyncpg.Connection) -> None:
     """为每个连接注册 jsonb codec，使 dict/list 可直传直取。"""
@@ -118,10 +129,11 @@ class PgRepository:
     async def history(self, thread_id: int, limit: int) -> list[ChatMessage]:
         """个人线程最近 limit 条，按时间升序返回。"""
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT role, sender_name, sender_id, content,
                    tool_call_id, tool_calls, external_id
-              FROM messages WHERE thread_id = $1 ORDER BY id DESC LIMIT $2
+              FROM messages WHERE thread_id = $1 AND {_DIALOGUE_ROW}
+             ORDER BY id DESC LIMIT $2
             """,
             thread_id,
             limit,
@@ -133,11 +145,11 @@ class PgRepository:
     ) -> list[ChatMessage]:
         """群窗口：他人的最近 limit 条（排除本人线程，保证与个人线程不重叠）。"""
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT role, sender_name, sender_id, content,
                    tool_call_id, tool_calls, external_id
               FROM messages
-             WHERE group_id = $1 AND thread_id <> $2
+             WHERE group_id = $1 AND thread_id <> $2 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $3
             """,
             group_id,
@@ -151,11 +163,11 @@ class PgRepository:
     ) -> list[ChatMessage]:
         """重建会话图用：同群最近 ``limit`` 条（跨线程，按时间升序）。"""
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT role, sender_name, sender_id, content,
                    tool_call_id, tool_calls, external_id
               FROM messages
-             WHERE group_id = $1
+             WHERE group_id = $1 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $2
             """,
             group_id,
@@ -182,12 +194,13 @@ class PgRepository:
         if group_id is None and thread_id is None:
             return []
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT role, sender_name, content, created_at
               FROM messages
              WHERE ($1::text IS NULL OR group_id = $1)
                AND ($2::bigint IS NULL OR thread_id = $2)
                AND (created_at AT TIME ZONE 'Asia/Shanghai')::date = $3::text::date
+               AND {_DIALOGUE_ROW}
              ORDER BY id ASC LIMIT $4
             """,
             group_id,
@@ -297,9 +310,10 @@ class PgRepository:
     async def cutoff_for_window(self, group_id: str, window: int) -> int:
         """群窗口最旧一条之前的 id（即压缩上界）。窗口不足时返回 0。"""
         value = await self.pool.fetchval(
-            """
+            f"""
             SELECT min(id) FROM (
-                SELECT id FROM messages WHERE group_id = $1 ORDER BY id DESC LIMIT $2
+                SELECT id FROM messages WHERE group_id = $1 AND {_DIALOGUE_ROW}
+                 ORDER BY id DESC LIMIT $2
             ) AS window_ids
             """,
             group_id,
@@ -311,10 +325,10 @@ class PgRepository:
         self, group_id: str, after_id: int, until_id: int
     ) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT id, sender_name, role, content
               FROM messages
-             WHERE group_id = $1 AND id > $2 AND id < $3
+             WHERE group_id = $1 AND id > $2 AND id < $3 AND {_DIALOGUE_ROW}
              ORDER BY id ASC
             """,
             group_id,
@@ -334,10 +348,10 @@ class PgRepository:
     ) -> list[dict[str, Any]]:
         """全量重建用：取 cutoff 之前最近 limit 条，按时间正序返回。"""
         rows = await self.pool.fetch(
-            """
+            f"""
             SELECT id, sender_name, role, content
               FROM messages
-             WHERE group_id = $1 AND id < $2
+             WHERE group_id = $1 AND id < $2 AND {_DIALOGUE_ROW}
              ORDER BY id DESC LIMIT $3
             """,
             group_id,

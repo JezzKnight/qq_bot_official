@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+from qq_bot.ai.types import ChatResponse
 from qq_bot.memory.compress import compress_if_needed
 from qq_bot.memory.memory_config import (
     CompressionConfig,
     MemoryConfig,
     ShortTermConfig,
 )
+from qq_bot.services import memory_compress
 
 
 def _config(
@@ -47,6 +51,16 @@ async def fake_summary(previous, messages) -> str:
     head = previous or ""
     tail = ";".join(f"{m['sender_name']}:{m['content']}" for m in messages)
     return f"{head}[{tail}]"
+
+
+async def test_summary_model_error_returns_no_summary(monkeypatch) -> None:
+    client = SimpleNamespace(chat=AsyncMock(return_value=ChatResponse(
+        content="模型返回错误：HTTP 400", error="HTTP 400",
+    )))
+    monkeypatch.setattr(
+        memory_compress, "get_client_for_model", AsyncMock(return_value=client)
+    )
+    assert await memory_compress.summarize_with_model(None, []) == ""
 
 
 async def test_below_threshold_does_nothing(repo) -> None:

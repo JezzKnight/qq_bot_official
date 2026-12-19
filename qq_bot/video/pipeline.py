@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from qq_bot.ai.types import ModelRequestError
 from qq_bot.platform.ports import MediaRef
 from qq_bot.services import token_usage
 from qq_bot.services.client_factory import (
@@ -211,7 +212,7 @@ class VideoAgent:
             len(insight.text),
         )
 
-    async def analyze(  # noqa: C901, PLR0915 —— 编排流程集中在这里
+    async def analyze(  # noqa: C901, PLR0912, PLR0915 —— 编排流程集中在这里
         self,
         raw: str | MediaRef,
         *,
@@ -320,6 +321,8 @@ class VideoAgent:
                     usage_recorder=self.usage_recorder or token_usage.record,
                     max_tokens=min(3600, max(1600, params.max_tokens)),
                 )
+            except ModelRequestError:
+                raise
             except Exception as exc:
                 logger.exception("视频理解模型调用失败")
                 msg = f"视觉模型分析失败: {type(exc).__name__}"

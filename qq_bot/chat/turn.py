@@ -326,7 +326,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                     question=question,
                     source=video_refs[0],
                     system_prompt=final_prompt,
-                    history=parts.as_history(),
+                    history=history,
                     model_name=model_name,
                     temperature=model_params.temperature,
                     max_tokens=model_params.max_tokens,
@@ -370,6 +370,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     last_search_query = ""
     reply_parts_used = 0
     final_content = FALLBACK_TEXT
+    model_failed = False
     tool_trace: list[ChatMessage] = []
     for _ in range(MAX_TOOL_ROUNDS):
         response = await client.chat(
@@ -385,6 +386,10 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             response.cached_tokens,
             response.completion_tokens,
         )
+        if response.error:
+            final_content = response.content or FALLBACK_TEXT
+            model_failed = True
+            break
         if not response.tool_calls:
             answer = response.content or ""
             if (
@@ -427,7 +432,10 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                         )
                     )
                     continue
-            final_content = _strip_echoed_notes(answer) or "AI暂时无法响应"
+            final_content = _strip_echoed_notes(answer)
+            if not final_content:
+                final_content = "AI暂时无法响应"
+                model_failed = True
             break
 
         messages.append(
@@ -484,7 +492,9 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                 if (
                     func["name"] == "watch_video"
                     and result
-                    and not result.startswith(("视频获取失败", "视频抽帧失败"))
+                    and not result.startswith(
+                        ("视频获取失败", "视频抽帧失败", "[视频解析失败]")
+                    )
                 ):
                     video_notes.append(result)
 
@@ -500,11 +510,12 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             )
     else:
         final_content = FALLBACK_TEXT
+        model_failed = True
 
-    assistant_text = final_content
+    assistant_text = None if model_failed else final_content
     quote_mid: str | None = None
     quote_text = ""
-    if is_group and getattr(config, "quote_reply_enabled", True):
+    if not model_failed and is_group and getattr(config, "quote_reply_enabled", True):
         parsed = quote.parse_quoted_reply(final_content)
         if parsed is not None:
             joined = parsed.quoted_body + (
@@ -528,7 +539,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
 
     auto_quote_mid: str | None = None
     if (
-        is_group
+        not model_failed
+        and is_group
         and quote_mid is None
         and final_content
         and quote.needs_auto_quote(
@@ -542,20 +554,20 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         auto_quote_mid = incoming.message_id
         logger.info("TURN auto_quote trigger=…%s", auto_quote_mid[-8:])
 
-    if is_group and getattr(config, "name_rewrite_enabled", True):
+    if not model_failed and is_group and getattr(config, "name_rewrite_enabled", True):
         final_content, renamed = await rewrite_names(
             memory, group_id=gid, text=final_content
         )
         if renamed:
             assistant_text, _ = await rewrite_names(
-                memory, group_id=gid, text=assistant_text
+                memory, group_id=gid, text=assistant_text or ""
             )
             logger.info(
                 "TURN rename %s",
                 "、".join(f"{old}→{new}" for old, new in dict(renamed).items()),
             )
 
-    pending_sticker = current_pending_sticker.get()
+    pending_sticker = None if model_failed else current_pending_sticker.get()
     current_pending_sticker.set(None)
     video_note = "\n\n".join(video_notes)
     if video_note:
@@ -570,7 +582,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         user_text=f"{identity_tag}\n{incoming.text}",
         assistant_text=assistant_text,
         extra_assistant_text=None,
-        tool_trace=tool_trace,
+        tool_trace=None if model_failed else tool_trace,
         usage=usage_context.snapshot(),
         model=model_name,
         sticker=pending_sticker[0] if pending_sticker is not None else None,
@@ -635,4 +647,4 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             )
     await _send_pending_sticker(incoming.reply, pending_sticker)
     await incoming.reply.finish()
-    return assistant_text
+    return assistant_text or ""

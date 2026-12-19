@@ -1,6 +1,10 @@
 from dataclasses import dataclass
 
 
+class ModelRequestError(RuntimeError):
+    """模型调用失败，供需要上层处理的辅助任务使用。"""
+
+
 @dataclass
 class ImageData:
     data: bytes
@@ -33,3 +37,5 @@ class ChatResponse:
     cached_tokens: int = 0  # 输入缓存命中 token
     tool_calls: list[dict] | None = None
     reasoning_content: str | None = None  # DeepSeek 思考模式的推理内容
+    # 请求失败时只设置 error，避免调用者把故障描述当作模型正文。
+    error: str | None = None

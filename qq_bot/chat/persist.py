@@ -43,7 +43,7 @@ async def persist_assistant(  # noqa: PLR0913 —— 一行的完整列，拆开
     *,
     thread_id: int | None,
     group_id: str | None,
-    assistant_text: str,
+    assistant_text: str | None,
     extra_assistant_text: str | None = None,
     sticker: str | None = None,
     usage: Any | None = None,
@@ -51,9 +51,13 @@ async def persist_assistant(  # noqa: PLR0913 —— 一行的完整列，拆开
     schedule: Callable[[str], None] | None = None,
     tool_trace: list[Any] | None = None,
 ) -> None:
-    """只写 assistant 消息和可选的分析笔记；用户消息已由 persist_user 写入。"""
+    """写助手回复及用量；正文为 None 时仅记录失败轮次用量。"""
     if memory is None or thread_id is None:
         return
+    if assistant_text is None:
+        tool_trace = None
+        extra_assistant_text = None
+        sticker = None
     try:
         for item in tool_trace or []:
             await memory.append(
@@ -103,7 +107,7 @@ async def persist_turn(  # noqa: PLR0913 —— 一轮对话的完整字段
     sender_id: str,
     sender_name: str,
     user_text: str,
-    assistant_text: str,
+    assistant_text: str | None,
     extra_assistant_text: str | None = None,
     sticker: str | None = None,
     usage: Any | None = None,

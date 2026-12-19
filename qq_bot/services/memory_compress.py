@@ -46,6 +46,8 @@ async def summarize_with_model(
         model=api_model_name(cfg.compression.model),
         temperature=0.3,
     )
+    if response.error:
+        return ""
     return (response.content or "").strip()
 
 

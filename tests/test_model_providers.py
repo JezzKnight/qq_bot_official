@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
 from uuid import UUID
 
 import httpx
+import pytest
 
+from qq_bot.ai.model_gateway import ModelGateway
 from qq_bot.ai.model_registry import ModelRegistry, load_registry
 from qq_bot.ai.openai_client import OpenaiCompatClient
 from qq_bot.ai.types import ChatMessage
-
-if TYPE_CHECKING:
-    import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CONFIG = _REPO_ROOT / "config" / "model.yaml"
@@ -102,9 +100,78 @@ def test_opencode_go_models_and_parameters() -> None:
         assert spec.provider_model == model
         assert spec.base_url == _PREFIXES["oc-"][0]
         assert spec.api_key_env == "OPENCODE_API_KEY"
+        assert spec.supports_message_name == (name not in {
+            "oc-gemini-4-argon", "oc-claude-haiku-5-5", "oc-gpt-6-luna"
+        })
     for name in ("oc-gemini-4-argon", "oc-kimi-k3.1-pro", "oc-claude-haiku-5-5"):
         assert registry.params_for(name).temperature is None
     assert registry.params_for("oc-glm-5.4").temperature == 1.0
+
+
+async def test_message_name_capability_preserves_identity_content(monkeypatch) -> None:
+    from qq_bot.services import client_factory
+
+    registry = _registry()
+    gateway = ModelGateway()
+    monkeypatch.setattr(client_factory, "get_registry", lambda: registry)
+    monkeypatch.setattr(client_factory, "_gateway", gateway)
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-key")
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "model": "test-model",
+            "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+        })
+
+    messages = [
+        ChatMessage(role="system", content="当前发言人是成员乙"),
+        ChatMessage(role="user", sender_name="成员甲", sender_id="A",
+                    content='<user identity id="A" name="成员甲"/>\n历史消息'),
+        ChatMessage(role="user", sender_name="成员乙", sender_id="B",
+                    content='<user identity id="B" name="成员乙"/>\n当前消息'),
+    ]
+    try:
+        for name in (
+            "oc-gemini-4-argon", "oc-claude-haiku-5-5", "oc-gpt-6-luna",
+            "oc-deepseek-v41-flash",
+        ):
+            client = await client_factory.get_client_for_model(name)
+            await client.close()
+            client._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            await client.chat(messages, model=registry.api_name(name))
+    finally:
+        await gateway.close_all()
+
+    for payload in requests[:3]:
+        assert all("name" not in message for message in payload["messages"])
+        assert [m["content"] for m in payload["messages"]] == [
+            m.content for m in messages
+        ]
+    assert requests[3]["messages"][1]["name"] == "成员甲"
+    assert requests[3]["messages"][2]["name"] == "成员乙"
+
+
+@pytest.mark.parametrize("status,body", [
+    (400, {"error": {"message": "messages[1].name unsupported"}}),
+    (200, {"error": {"message": "upstream failed"}}),
+    (502, None),
+    (200, {"choices": [{}]}),
+])
+async def test_api_error_has_no_assistant_content(status, body) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        if body is None:
+            return httpx.Response(status, text="Bad gateway")
+        return httpx.Response(status, json=body)
+
+    client = OpenaiCompatClient(_PREFIXES["oc-"][0], "test-key")
+    await client.close()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as transport:
+        client._client = transport
+        response = await client.chat([ChatMessage(role="user", content="hello")])
+    assert response.error
+    assert response.content is None
 
 
 async def test_opencode_go_session_header_and_request_parameters() -> None:

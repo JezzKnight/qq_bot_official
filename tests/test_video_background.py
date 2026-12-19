@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from qq_bot.ai.types import ChatResponse
 from qq_bot.chat import turn as turn_mod
 from qq_bot.chat import video_background
 from qq_bot.chat.persist import persist_user
@@ -134,7 +136,7 @@ async def test_background_job_answers_and_persists_note(repo, monkeypatch) -> No
 
     class FakeClient:
         async def chat(self, **_kwargs):
-            return SimpleNamespace(
+            return ChatResponse(
                 content="暗猫很强 视频里说值得抽",
                 prompt_tokens=100,
                 cached_tokens=0,
@@ -206,3 +208,33 @@ async def test_background_job_answers_and_persists_note(repo, monkeypatch) -> No
     assert [row["role"] for row in rows] == ["user", "assistant", "assistant"]
     assert rows[1]["content"] == "暗猫很强 视频里说值得抽"
     assert "视频里在讲暗猫的角色评测" in rows[2]["content"]
+
+
+async def test_background_reply_error_keeps_usage_without_assistant_text(monkeypatch):
+    agent = SimpleNamespace(
+        analyze=AsyncMock(return_value=SimpleNamespace(text="分析记录"))
+    )
+    client = SimpleNamespace(
+        chat=AsyncMock(return_value=ChatResponse(error="HTTP 400"))
+    )
+    repo = SimpleNamespace(append=AsyncMock())
+    monkeypatch.setattr(video_background, "VideoAgent", lambda **_kwargs: agent)
+    monkeypatch.setattr(video_background, "get_memory", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        video_background, "get_client_for_model", AsyncMock(return_value=client)
+    )
+    reply = FakeReply()
+    job = video_background.VideoJob(
+        incoming=_incoming(reply), thread_id=1, group_id=None,
+        sender_id="openid-12345", sender_name="测试用户", user_text="看看这个视频",
+        question="说说这个视频", source="https://example.com/video.mp4",
+        system_prompt="测试", history=[], model_name="test-model", temperature=0.7,
+        max_tokens=100, max_context_tokens=4000, memory=repo, schedule=None,
+        typing_delay=False,
+    )
+    await video_background._run_video_job(job)
+    assert reply.finished
+    assert reply.sent == [("text", "模型暂时无法响应 稍后再试")]
+    repo.append.assert_awaited_once()
+    assert repo.append.await_args.kwargs["content"] is None
+    assert repo.append.await_args.kwargs["llm_calls"] == 1

@@ -50,6 +50,7 @@ class ModelSpec:
     api_key_env: str = ""
     api_model: str = ""
     params: ModelParams = field(default_factory=ModelParams)
+    supports_message_name: bool = True
 
     @property
     def api_key(self) -> str:
@@ -167,6 +168,10 @@ def load_registry(path: str | Path | None = None) -> ModelRegistry:
         if not item.get("base_url"):
             msg = f"模型 {name} 缺少 base_url"
             raise ModelConfigError(msg)
+        supports_message_name = item.get("supports_message_name", True)
+        if not isinstance(supports_message_name, bool):
+            msg = f"模型 {name} 的 supports_message_name 必须为布尔值"
+            raise ModelConfigError(msg)
         specs.append(
             ModelSpec(
                 name=name,
@@ -174,6 +179,7 @@ def load_registry(path: str | Path | None = None) -> ModelRegistry:
                 api_key_env=str(item.get("api_key_env") or "").strip(),
                 api_model=str(item.get("api_model") or name).strip(),
                 params=_as_params(item.get("params"), base),
+                supports_message_name=supports_message_name,
             )
         )
 

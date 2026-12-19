@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from prompts.service import prompt_service
-from qq_bot.ai.types import ChatMessage, ImageData
+from qq_bot.ai.types import ChatMessage, ImageData, ModelRequestError
 
 if TYPE_CHECKING:
     from .types import VideoFrame, VideoSource
@@ -113,6 +113,9 @@ async def analyze_frames(  # noqa: PLR0913 —— 模型调用参数较多
                 response.cached_tokens,
                 response.completion_tokens,
             )
+        if response.error:
+            msg = "视觉模型接口请求失败"
+            raise ModelRequestError(msg)
         return (response.content or "").strip()
 
     text = await _call(max_tokens)

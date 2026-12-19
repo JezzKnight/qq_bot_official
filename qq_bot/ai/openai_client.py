@@ -14,17 +14,20 @@ class OpenaiCompatClient:
     """
 
     # httpx.AsyncClient构造函数是同步的，只创建对象不涉及IO
-    def __init__(
+    def __init__(  # noqa: PLR0913 -- 端点、凭据、超时和协议能力独立配置
         self,
         base_url: str,
         api_key: str,
         default_model: str = "deepseek-chat",
         timeout: float = 180.0,
         connect_timeout: float = 10.0,
+        *,
+        supports_message_name: bool = True,
     ):
         self.base_url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
         self.default_model = default_model
+        self.supports_message_name = supports_message_name
         # 在init中创建对象复用连接池
         # trust_env=False：不读取系统环境代理（如 ZodAccess 等本地代理软件注入的 HTTP_PROXY）。
         # 若不关掉，发往本机 llama.cpp（127.0.0.1）的请求会被代理劫持，导致连接被重置 / 返回空响应。
@@ -92,7 +95,7 @@ class OpenaiCompatClient:
                 msg["tool_calls"] = m.tool_calls
             if m.tool_call_id is not None:
                 msg["tool_call_id"] = m.tool_call_id
-            if m.sender_name is not None:
+            if self.supports_message_name and m.sender_name is not None:
                 msg["name"] = m.sender_name
             # DeepSeek 思考模式：assistant 需原样回传 reasoning_content
             if m.role == "assistant" and m.reasoning_content is not None:
@@ -139,7 +142,7 @@ class OpenaiCompatClient:
             print(
                 f"[ERROR] API 调用失败 (已重试{max_retries}次): {type(last_error).__name__}: {last_error}"
             )
-            return ChatResponse(content="AI暂时无法响应，请稍后重试")
+            return ChatResponse(error=f"{type(last_error).__name__}: {last_error}")
         """
         返回内容解析
         {
@@ -169,27 +172,47 @@ class OpenaiCompatClient:
         """
         # Pyright/Pylance 把 assert x is not None 当作类型收窄指令——在 assert 之后的代码里，x 被收窄为 Response
         assert resp is not None
-        data = resp.json()
+        return self._parse_response(resp)
+
+    @staticmethod
+    def _parse_response(resp: httpx.Response) -> ChatResponse:
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
 
         print(f"data:{data}")
         # 服务商返回错误结构（{error: {...}}，如模型不支持图片输入/额度超限）而非正常 choices 时，
         # 优雅降级为可读消息返回给上层，避免 data["choices"] 抛 KeyError 导致整个会话崩溃
-        if "choices" not in data or not data.get("choices"):
-            error_info = data.get("error") or {}
-            err_msg = (
-                error_info.get("message")
-                or f"HTTP {resp.status_code}: {str(data)[:200]}"
-            )
-            print(f"[ERROR] 模型服务返回错误: {err_msg}")
-            return ChatResponse(content=f"模型返回错误：{err_msg}")
-
+        if not isinstance(data, dict):
+            data = {}
         usage = data.get("usage") or {}
-        message = data["choices"][0]["message"]
+        choices = data.get("choices") or []
+        choice = choices[0] if isinstance(choices, list) and choices else {}
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if resp.is_error or not isinstance(message, dict) or data.get("error"):
+            error_info = data.get("error") or {}
+            detail = (
+                error_info.get("message")
+                if isinstance(error_info, dict)
+                else str(error_info)
+            )
+            err_msg = str(detail or f"HTTP {resp.status_code}: {str(data)[:200]}")
+            print(f"[ERROR] 模型服务返回错误: {err_msg}")
+            return ChatResponse(
+                error=err_msg,
+                prompt_tokens=usage.get("prompt_tokens", 0),
+                completion_tokens=usage.get("completion_tokens", 0),
+                cached_tokens=(usage.get("prompt_tokens_details") or {}).get(
+                    "cached_tokens", 0
+                ),
+            )
+
         return ChatResponse(
             # 工具调用的话可能content为None所以改用.get来处理None
             content=message.get("content"),
-            model=data["model"],
-            finish_reason=data["choices"][0]["finish_reason"],
+            model=data.get("model"),
+            finish_reason=choice.get("finish_reason"),
             prompt_tokens=usage.get("prompt_tokens", 0),
             completion_tokens=usage.get("completion_tokens", 0),
             # 输入缓存命中 token（DeepSeek/OpenAI 缓存机制）
