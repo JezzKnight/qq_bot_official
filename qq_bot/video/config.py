@@ -56,10 +56,14 @@ class VideoConfig:
     max_duration: int = 600
     max_frames: int = 8
     max_bytes: int = 160 * 1024 * 1024
+    max_image_bytes: int = 32 * 1024 * 1024
     frame_width: int = 768
     scene_threshold: float = 10.0
     max_subtitle_chars: int = 6_000
+    animation_default_frames: int = 4
+    animation_max_frames: int = 8
     vision_model: str = ""
+    vision_concurrency: int = 2
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     ytdlp: str = "yt-dlp"
@@ -68,6 +72,7 @@ class VideoConfig:
     download_timeout: float = 180.0
     ytdlp_timeout: float = 240.0
     job_timeout: float = 1800.0
+    image_wait_timeout: float = 25.0
 
 
 def _env_enabled() -> bool:
@@ -112,6 +117,22 @@ def _as_float(section: dict[str, Any], key: str, default: float) -> float:
     except (TypeError, ValueError) as exc:
         msg = f"config/video.yaml 的 {key} 必须是数字: {value!r}"
         raise VideoConfigError(msg) from exc
+
+
+def _positive_int(section: dict[str, Any], key: str, default: int) -> int:
+    value = _as_int(section, key, default)
+    if value <= 0:
+        msg = f"config/video.yaml 的 {key} 必须是正整数: {value!r}"
+        raise VideoConfigError(msg)
+    return value
+
+
+def _positive_float(section: dict[str, Any], key: str, default: float) -> float:
+    value = _as_float(section, key, default)
+    if value <= 0:
+        msg = f"config/video.yaml 的 {key} 必须是正数: {value!r}"
+        raise VideoConfigError(msg)
+    return value
 
 
 def _as_bool(section: dict[str, Any], key: str, *, default: bool) -> bool:
@@ -171,19 +192,41 @@ def load_video_config(path: str | Path | None = None) -> VideoConfig:
     binaries = _section(data, "binaries")
     cookies = _section(data, "cookies")
 
+    max_image_mb = _positive_int(limits, "max_image_mb", 32)
+    animation_default_frames = _positive_int(
+        frames, "animation_default_frames", base.animation_default_frames
+    )
+    animation_max_frames = _positive_int(
+        frames, "animation_max_frames", base.animation_max_frames
+    )
+    if animation_max_frames < animation_default_frames:
+        msg = (
+            "config/video.yaml 的 animation_max_frames "
+            "不能小于 animation_default_frames"
+        )
+        raise VideoConfigError(msg)
+    vision_concurrency = _positive_int(vision, "concurrency", base.vision_concurrency)
+    image_wait_timeout = _positive_float(
+        timeouts, "image_wait_sec", base.image_wait_timeout
+    )
+
     return VideoConfig(
         enabled=enabled,
         background_enabled=_as_bool(background, "enabled", default=True),
         max_duration=_as_int(limits, "max_duration_sec", base.max_duration),
         max_frames=max(3, _as_int(limits, "max_frames", base.max_frames)),
         max_bytes=max(1, _as_int(limits, "max_file_mb", 160)) * 1024 * 1024,
+        max_image_bytes=max_image_mb * 1024 * 1024,
         frame_width=max(320, _as_int(frames, "width", base.frame_width)),
         scene_threshold=_as_float(frames, "scene_threshold", base.scene_threshold),
         max_subtitle_chars=max(
             1000,
             _as_int(limits, "subtitle_chars", base.max_subtitle_chars),
         ),
+        animation_default_frames=animation_default_frames,
+        animation_max_frames=animation_max_frames,
         vision_model=_as_str(vision, "model", ""),
+        vision_concurrency=vision_concurrency,
         ffmpeg=_as_binary(binaries, "ffmpeg", "ffmpeg"),
         ffprobe=_as_binary(binaries, "ffprobe", "ffprobe"),
         ytdlp=_as_binary(binaries, "ytdlp", "yt-dlp"),
@@ -192,6 +235,7 @@ def load_video_config(path: str | Path | None = None) -> VideoConfig:
         download_timeout=_as_float(timeouts, "download_sec", base.download_timeout),
         ytdlp_timeout=_as_float(timeouts, "ytdlp_sec", base.ytdlp_timeout),
         job_timeout=_as_float(timeouts, "job_sec", base.job_timeout),
+        image_wait_timeout=image_wait_timeout,
     )
 
 

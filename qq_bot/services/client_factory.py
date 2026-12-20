@@ -5,13 +5,27 @@
 调用方拿到的仍是带 ``.chat()`` 的 OpenAI 兼容客户端，签名与旧版一致。
 """
 
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
 from qq_bot.ai.model_gateway import ModelGateway
 from qq_bot.ai.model_registry import ModelParams, get_registry
-from qq_bot.ai.openai_client import OpenaiCompatClient
+
+if TYPE_CHECKING:
+    from qq_bot.ai.openai_client import OpenaiCompatClient
 
 # 全局网关：按端点、密钥、超时及协议能力维护连接池
 _EMPTY_REGISTRY_MSG = "model.yaml 未配置任何可用模型"
 _gateway = ModelGateway()
+
+# 视频视觉理解独立配置（与主对话模型无关，不读取 model.yaml）
+_VISION_BASE_URL_ENV = "VISION_BASE_URL"
+_VISION_API_KEY_ENV = "VISION_API_KEY"
+_VISION_MODEL_ENV = "VISION_MODEL"
+_VISION_TIMEOUT = 180.0
+_VISION_CONNECT_TIMEOUT = 10.0
 
 
 # ── 配置读取（统一走 model.yaml）────────────────────────────────
@@ -33,6 +47,59 @@ def api_model_name(model: str) -> str:
 
 
 # ── 客户端获取 ───────────────────────────────────────────────
+
+
+def vision_configured() -> bool:
+    """视觉模型三个环境变量是否都已填写（独立于主对话模型）。"""
+    return all(
+        (os.getenv(name, "") or "").strip()
+        for name in (_VISION_BASE_URL_ENV, _VISION_API_KEY_ENV, _VISION_MODEL_ENV)
+    )
+
+
+def _vision_env() -> tuple[str, str, str]:
+    """读取并校验视觉模型配置；缺失时抛清晰错误，不回退默认模型。"""
+    values = {
+        name: (os.getenv(name, "") or "").strip()
+        for name in (_VISION_BASE_URL_ENV, _VISION_API_KEY_ENV, _VISION_MODEL_ENV)
+    }
+    missing = [name for name, value in values.items() if not value]
+    if missing:
+        msg = (
+            "视觉模型未配置，缺少环境变量: "
+            + ", ".join(missing)
+            + "（需同时配置 VISION_BASE_URL / VISION_API_KEY / VISION_MODEL，"
+            "不会回退主对话模型）"
+        )
+        raise RuntimeError(msg)
+    base_url = values[_VISION_BASE_URL_ENV].rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        msg = (
+            "VISION_BASE_URL 不要包含 /chat/completions，"
+            "只填到 OpenAI 兼容根路径（如 https://opencode.ai/inference/go/openai/v1）"
+        )
+        raise RuntimeError(msg)
+    if not base_url.startswith(("http://", "https://")):
+        msg = f"VISION_BASE_URL 必须是 http(s) 地址: {base_url!r}"
+        raise RuntimeError(msg)
+    return base_url, values[_VISION_API_KEY_ENV], values[_VISION_MODEL_ENV]
+
+
+async def get_vision_client() -> tuple[OpenaiCompatClient, str]:
+    """取视频视觉理解专用客户端与实际 API model ID。
+
+    与主对话模型完全独立：三个环境变量缺一即报错，不回退默认模型。
+    OpenCode Go 端点会自动带上既有的 x-opencode-session 会话头。
+    """
+    base_url, api_key, model = _vision_env()
+    client = _gateway.get_client(
+        base_url,
+        api_key,
+        default_model=model,
+        timeout=_VISION_TIMEOUT,
+        connect_timeout=_VISION_CONNECT_TIMEOUT,
+    )
+    return client, model
 
 
 async def get_client_for_model(model: str) -> OpenaiCompatClient:

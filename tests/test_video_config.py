@@ -17,17 +17,22 @@ background:
 limits:
   max_duration_sec: 900
   max_file_mb: 128
+  max_image_mb: 16
   max_frames: 12
   subtitle_chars: 2000
 frames:
   width: 640
   scene_threshold: 5
+  animation_default_frames: 3
+  animation_max_frames: 6
 timeouts:
   download_sec: 300
   ytdlp_sec: 400
   job_sec: 500
+  image_wait_sec: 12.5
 vision:
   model: glm-4v
+  concurrency: 3
 binaries:
   ffmpeg: ""
   ffprobe: ""
@@ -52,14 +57,19 @@ def test_loads_yaml_values(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert cfg.max_duration == 900
     assert cfg.max_frames == 12
     assert cfg.max_bytes == 128 * 1024 * 1024
+    assert cfg.max_image_bytes == 16 * 1024 * 1024
     assert cfg.frame_width == 640
     assert cfg.scene_threshold == pytest.approx(5)
     assert cfg.max_subtitle_chars == 2000
+    assert cfg.animation_default_frames == 3
+    assert cfg.animation_max_frames == 6
     assert cfg.vision_model == "glm-4v"
+    assert cfg.vision_concurrency == 3
     assert cfg.ytdlp_cookies == "/tmp/cookies.txt"
     assert cfg.download_timeout == pytest.approx(300)
     assert cfg.ytdlp_timeout == pytest.approx(400)
     assert cfg.job_timeout == pytest.approx(500)
+    assert cfg.image_wait_timeout == pytest.approx(12.5)
 
 
 def test_switch_off_disables_feature(
@@ -90,7 +100,24 @@ def test_missing_file_returns_defaults(
     assert cfg.max_duration == 600
     assert cfg.max_frames == 8
     assert cfg.max_bytes == 160 * 1024 * 1024
+    assert cfg.max_image_bytes == 32 * 1024 * 1024
     assert cfg.frame_width == 768
+    assert cfg.animation_default_frames == 4
+    assert cfg.animation_max_frames == 8
+    assert cfg.vision_concurrency == 2
+    assert cfg.image_wait_timeout == pytest.approx(25.0)
+
+
+def test_empty_yaml_uses_vision_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("VIDEO_UNDERSTANDING_ENABLED", raising=False)
+    cfg = load_video_config(_write(tmp_path, ""))
+    assert cfg.max_image_bytes == 32 * 1024 * 1024
+    assert cfg.animation_default_frames == 4
+    assert cfg.animation_max_frames == 8
+    assert cfg.vision_concurrency == 2
+    assert cfg.image_wait_timeout == pytest.approx(25.0)
 
 
 def test_invalid_switch_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -134,3 +161,23 @@ frames:
     assert cfg.max_bytes == 1024 * 1024
     assert cfg.max_subtitle_chars == 1000
     assert cfg.frame_width == 320
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "limits:\n  max_image_mb: 0\n",
+        "limits:\n  max_image_mb: -1\n",
+        "frames:\n  animation_default_frames: 0\n",
+        "frames:\n  animation_default_frames: 5\n  animation_max_frames: 4\n",
+        "vision:\n  concurrency: 0\n",
+        "timeouts:\n  image_wait_sec: 0\n",
+        "timeouts:\n  image_wait_sec: -2.5\n",
+    ],
+)
+def test_vision_fields_must_be_positive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    monkeypatch.delenv("VIDEO_UNDERSTANDING_ENABLED", raising=False)
+    with pytest.raises(VideoConfigError):
+        load_video_config(_write(tmp_path, body))

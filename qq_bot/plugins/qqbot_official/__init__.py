@@ -43,6 +43,11 @@ from qq_bot.platform.qqbot.incoming import (
 from qq_bot.platform.qqbot.reply import QQReply
 from qq_bot.platform.qqbot.sampling import AtReplaySampler, recording_replies
 from qq_bot.services.config import AiChatConfig
+from qq_bot.services.media_collection import (
+    schedule_media,
+    shutdown_media_workers,
+    start_media_workers,
+)
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
 from qq_bot.services.session_store import set_session_model
@@ -51,6 +56,11 @@ from qq_bot.services.sticker_sync import sync_stickers
 from .commands import handle_command
 
 logger = logging.getLogger(__name__)
+
+
+def _has_direct_image(incoming: Incoming) -> bool:
+    return any(ref.kind == "image" and not ref.quoted for ref in incoming.images)
+
 
 __plugin_meta__ = PluginMetadata(
     name="QQ 官方机器人对话",
@@ -103,6 +113,21 @@ async def _sync_stickers_on_startup() -> None:
         )
     except Exception:
         logger.exception("QQ 模式表情包同步失败")
+    try:
+        repo = await get_memory()
+        if repo is not None:
+            start_media_workers(repo)
+    except Exception:
+        logger.exception("QQ 模式媒体采集 worker 启动失败")
+
+
+@driver.on_shutdown
+async def _shutdown_media_on_shutdown() -> None:
+    try:
+        await shutdown_media_workers()
+        logger.info("QQ 模式媒体采集 worker 已关闭")
+    except Exception:
+        logger.exception("QQ 模式媒体采集 worker 关闭失败")
 
 
 _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {
@@ -254,6 +279,18 @@ def _carry_last_message(incoming: Incoming) -> Incoming | None:
     )
 
 
+async def _record_early_direct_image(
+    bot: Bot, event: QQMessageEvent, incoming: Incoming
+) -> None:
+    """早退的 @ 路径（指令/空消息/静默）也要把附带直接图片落库并安排采集。"""
+    if not incoming.group_key or not _has_direct_image(incoming):
+        return
+    try:
+        await _record_full_message(bot, event, incoming=incoming)
+    except Exception:
+        logger.exception("早退路径图片消息落库失败 group=%s", incoming.group_key)
+
+
 async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
     incoming = qq_from_event(event, reply=QQReply(bot, event))
     config = get_plugin_config(AiChatConfig)
@@ -264,11 +301,13 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
     carried: Incoming | None = None
     if not incoming.text and not incoming.images:
         if not incoming.group_key or not mention_bot:
+            await _record_early_direct_image(bot, event, incoming)
             await bot.send(event, MessageSegment.text("你发了个空消息 我没看懂"))
             return
         # 空 @：多半是在催上一条没被接的话，先把它捞回来
         carried = _carry_last_message(incoming)
         if carried is None:
+            await _record_early_direct_image(bot, event, incoming)
             presence.manager.open_window(
                 incoming.group_key,
                 config=conv_config.presence,
@@ -296,6 +335,7 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
         )
         if decision.action is presence.Action.MUTE_ACK:
             # 只回执，不再走完整 turn：用户要的是「闭嘴」，不是解释。
+            await _record_early_direct_image(bot, event, incoming)
             await incoming.reply.passive(decision.ack or "好")
             return
     turn_incoming = carried or incoming
@@ -320,7 +360,7 @@ async def _dispatch(bot: Bot, event: QQMessageEvent) -> None:  # noqa: C901
             conversation.manager.note_bot(incoming.group_key, body or "", at=now)
 
 
-async def _record_full_message(
+async def _record_full_message(  # noqa: C901 -- 落库和图片、摘要调度
     bot: Bot,
     event: QQMessageEvent,
     *,
@@ -361,7 +401,7 @@ async def _record_full_message(
         content += f"\n[图片 x{len(incoming.images)}]"
     thread_id = await repo.ensure_thread("group_member", gid, uid)
     name = incoming.display_name or "群成员"
-    await repo.append(
+    message_id = await repo.append(
         thread_id=thread_id,
         group_id=gid,
         sender_id=uid,
@@ -375,6 +415,16 @@ async def _record_full_message(
         observed_at=incoming.observed_at,
         images=[{"type": ref.kind} for ref in incoming.images] or None,
     )
+    if not message_id and incoming.message_id:
+        try:
+            message_id = await repo.message_id_for_external(
+                thread_id, incoming.message_id
+            )
+        except Exception:
+            logger.warning("无法回查群消息的数据库 ID", exc_info=True)
+            message_id = None
+    if _has_direct_image(incoming) and message_id:
+        schedule_media(repo, incoming, int(message_id))
     schedule_compress(gid)
 
 
@@ -402,6 +452,9 @@ if _FULL_GROUP:
 async def handle_cmd(bot: Bot, event: QQMessageEvent, state: T_State) -> None:
     repo = await get_memory()
     reply = QQReply(bot, event)
+    if getattr(event, "group_openid", None):
+        incoming = qq_from_event(event, reply=reply)
+        await _record_early_direct_image(bot, event, incoming)
     # 不在这里拦截 None：/reboot 不依赖记忆库，仍然可用
     with recording_replies(state.get(_SAMPLE_STATE_KEY)):
         await handle_command(event, reply, repo)

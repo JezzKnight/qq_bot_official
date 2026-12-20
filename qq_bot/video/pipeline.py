@@ -15,12 +15,7 @@ import httpx
 from qq_bot.ai.types import ModelRequestError
 from qq_bot.platform.ports import MediaRef
 from qq_bot.services import token_usage
-from qq_bot.services.client_factory import (
-    api_model_name,
-    default_model_name,
-    get_client_for_model,
-    get_model_params,
-)
+from qq_bot.services.client_factory import get_vision_client
 
 from .analyzer import analyze_frames
 from .bilibili import BilibiliError, fetch_meta, fetch_subtitles, resolve_b23
@@ -48,8 +43,8 @@ class VideoAgent:
         note_store: VideoNoteStore | None = None,
     ) -> None:
         self.config = config or get_video_config()
-        raw_model = model or self.config.vision_model or default_model_name()
-        self.model = api_model_name(raw_model)
+        # 仅保留给离线测试/调用方观察；真实请求的模型以 .env 的 VISION_MODEL 为准。
+        self.model = model or self.config.vision_model
         self.usage_recorder = usage_recorder
         self.note_store = note_store
 
@@ -304,30 +299,36 @@ class VideoAgent:
                 warnings,
             )
 
-            client = await get_client_for_model(self.model)
-            params = get_model_params(self.model)
+            # 视觉请求独立走 VISION_* 配置，不根据 /model 或默认对话模型路由。
             try:
-                text = await analyze_frames(
-                    client=client,
-                    model=self.model,
-                    source=source,
-                    title=title,
-                    duration=duration,
-                    description=description,
-                    transcript=transcript,
-                    subtitle_lang=subtitle_lang,
-                    frames=frames,
-                    question=question,
-                    usage_recorder=self.usage_recorder or token_usage.record,
-                    max_tokens=min(3600, max(1600, params.max_tokens)),
-                )
-            except ModelRequestError:
-                raise
-            except Exception as exc:
-                logger.exception("视频理解模型调用失败")
-                msg = f"视觉模型分析失败: {type(exc).__name__}"
+                client, actual_model = await get_vision_client()
+            except Exception:
+                logger.exception("视觉模型客户端初始化失败")
+                msg = "视觉模型分析失败: 视觉模型未配置"
                 warnings.append(msg)
                 text = msg
+            else:
+                try:
+                    text = await analyze_frames(
+                        client=client,
+                        model=actual_model,
+                        source=source,
+                        title=title,
+                        duration=duration,
+                        description=description,
+                        transcript=transcript,
+                        subtitle_lang=subtitle_lang,
+                        frames=frames,
+                        question=question,
+                        usage_recorder=self.usage_recorder or token_usage.record,
+                    )
+                except ModelRequestError:
+                    raise
+                except Exception as exc:
+                    logger.exception("视频理解模型调用失败")
+                    msg = f"视觉模型分析失败: {type(exc).__name__}"
+                    warnings.append(msg)
+                    text = msg
 
             body = [
                 f"视频：{title}（{int(duration) // 60:02d}:{int(duration) % 60:02d}，"

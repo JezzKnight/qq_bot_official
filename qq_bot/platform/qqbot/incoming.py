@@ -184,7 +184,7 @@ def from_event(event: Any, *, reply: ReplyTarget) -> Incoming:
         if content_type.startswith("image/") and url:
             quoted_url = str(url)
             if all(ref.url != quoted_url for ref in media):
-                media.append(MediaRef(kind="image", url=quoted_url))
+                media.append(MediaRef(kind="image", url=quoted_url, quoted=True))
 
     text = (
         _quoted_prefix(event)

@@ -12,21 +12,26 @@ background:
 limits:
   max_duration_sec: 1800   # 视频时长上限；超过仍会抽帧，但会明确提示
   max_file_mb: 512         # 视频文件大小上限（MB）
+  max_image_mb: 32         # 单张图片/动图大小上限（MB），避免视觉请求过大
   max_frames: 41           # 最多抽多少帧；优先 scdet 场景帧，不足时均匀补帧
   subtitle_chars: 6000     # 送给视觉模型的字幕字符上限
 
 frames:
   width: 768               # 抽帧宽度（像素）
   scene_threshold: 10      # scdet 场景阈值，越大越不敏感
+  animation_default_frames: 4  # 动图/GIF 默认抽帧数
+  animation_max_frames: 8      # 动图/GIF 最多抽帧数
 
 timeouts:
   download_sec: 600        # 视频下载超时；慢网络下的 30 分钟视频需要更久
   ytdlp_sec: 900           # yt-dlp 自身超时
   job_sec: 1800            # 单个后台视频任务总超时（下载 + 抽帧 + 视觉理解）
+  image_wait_sec: 25.0     # 回复等待图片/动图下载与视觉结果的总时限（秒）
 
 vision:
-  # 视频理解模型；留空使用默认模型
+  # 旧字段：仅为兼容旧配置读取保留；生产视觉模型改用 .env 的 VISION_* 配置
   model: ""
+  concurrency: 2           # 视觉理解并发上限
 
 binaries:
   # 留空自动探测 PATH / .venv/bin；需要指定时填绝对路径

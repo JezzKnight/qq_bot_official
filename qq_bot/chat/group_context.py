@@ -209,6 +209,7 @@ def _history_records(
                 "mentions": message.mentions,
                 "reply_to": message.reply_to,
                 "media": message.media_types or [],
+                "media_notes": message.media_notes or [],
             }
         )
     for row in history:
@@ -317,6 +318,7 @@ async def build_group_payload(  # noqa: PLR0913 -- 本轮上下文配置独立�
         "reply_to": quoted_alias,
         "kind": "automatic" if incoming.auto_reply else "direct",
         "media": [ref.kind for ref in incoming.images],
+        "media_notes": [],
     }
     if incoming.hint:
         trigger["context_hint"] = incoming.hint

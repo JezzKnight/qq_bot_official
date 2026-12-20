@@ -378,3 +378,185 @@ async def test_turn_rewrites_alias_to_preferred(patched, repo) -> None:
     reply = FakeReply()
     await turn_mod.run_turn(_incoming(reply, group=group), config=_config())
     assert ("mention", "openid-12345|叫狗哥来") in reply.sent
+
+
+def _media_turn_repo(append_return: int = 42) -> SimpleNamespace:
+    return SimpleNamespace(
+        ensure_thread=AsyncMock(return_value=1),
+        preferred_name=AsyncMock(return_value=None),
+        refresh_member_name=AsyncMock(),
+        append=AsyncMock(return_value=append_return),
+        message_id_for_external=AsyncMock(return_value=77),
+        list_profile_attributes=AsyncMock(return_value=[]),
+        list_memories=AsyncMock(return_value=[]),
+        list_glossary=AsyncMock(return_value=[]),
+        list_members=AsyncMock(return_value=[]),
+        list_names=AsyncMock(return_value=[]),
+        list_stickers=AsyncMock(return_value=[]),
+    )
+
+
+def _patch_media_turn(monkeypatch, repo, notes):
+    client = SimpleNamespace(
+        chat=AsyncMock(
+            return_value=ChatResponse(
+                content="好呀",
+                prompt_tokens=10,
+                cached_tokens=0,
+                completion_tokens=3,
+            )
+        )
+    )
+    monkeypatch.setattr(turn_mod, "get_memory", AsyncMock(return_value=repo))
+    monkeypatch.setattr(
+        turn_mod, "get_client_for_model", AsyncMock(return_value=client)
+    )
+    monkeypatch.setattr(turn_mod, "get_session_model", lambda *_a: "test-model")
+    monkeypatch.setattr(turn_mod, "default_model_name", lambda: "test-model")
+    monkeypatch.setattr(
+        turn_mod,
+        "get_model_params",
+        lambda _m: SimpleNamespace(temperature=0.7, max_tokens=100),
+    )
+    monkeypatch.setattr(
+        turn_mod, "build_context", AsyncMock(return_value=ContextParts())
+    )
+    monkeypatch.setattr(turn_mod, "catalog_for_context", AsyncMock(return_value=""))
+    monkeypatch.setattr(turn_mod, "catalog_text", lambda: "")
+    monkeypatch.setattr(turn_mod, "schedule_compress", lambda _g: None)
+    monkeypatch.setattr(turn_mod, "rewrite_names", AsyncMock(return_value=("好呀", [])))
+    monkeypatch.setattr(turn_mod, "build_private_injection", AsyncMock(return_value=""))
+    monkeypatch.setattr(
+        turn_mod,
+        "get_video_config",
+        lambda: SimpleNamespace(enabled=False, background_enabled=False),
+    )
+    monkeypatch.setattr(
+        turn_mod, "media_for_reply", AsyncMock(return_value=list(notes))
+    )
+    return client
+
+
+async def test_turn_group_media_notes_structure_and_single_persist(
+    monkeypatch,
+) -> None:
+    import json
+
+    from qq_bot.platform.ports import MediaRef
+
+    repo = _media_turn_repo()
+    notes = [{"visual_summary": "一只红猫", "uncertainty": "轮廓略糊"}]
+    client = _patch_media_turn(monkeypatch, repo, notes)
+    incoming = dataclasses.replace(
+        _incoming(FakeReply(), group="g-media"),
+        images=[MediaRef(kind="image", url="https://example.com/a.png")],
+    )
+    config = _config()
+    config.quote_reply_enabled = False
+    config.quote_race_enabled = False
+    config.name_rewrite_enabled = False
+
+    assert await turn_mod.run_turn(incoming, config=config) == "好呀"
+
+    assert turn_mod.media_for_reply.await_args.args[1] is incoming
+    assert turn_mod.media_for_reply.await_args.args[2] == 42
+    messages = client.chat.await_args.kwargs["messages"]
+    assert [m.role for m in messages] == ["system", "user"]
+    assert messages[1].images is None
+    payload = json.loads(messages[1].content)
+    assert payload["trigger"]["media_notes"] == notes
+    user_rows = [
+        call.kwargs
+        for call in repo.append.await_args_list
+        if call.kwargs.get("role") == "user"
+    ]
+    assert len(user_rows) == 1
+    assert user_rows[0]["external_id"] == incoming.message_id
+
+
+async def test_turn_private_media_notes_in_user_text_with_boundaries(
+    monkeypatch,
+) -> None:
+    from qq_bot.platform.ports import MediaRef
+
+    repo = _media_turn_repo()
+    notes = [{"visual_summary": "蓝色小鲸鱼", "uncertainty": "文字看不清"}]
+    client = _patch_media_turn(monkeypatch, repo, notes)
+    incoming = dataclasses.replace(
+        _incoming(FakeReply()),
+        images=[MediaRef(kind="image", data=b"fake")],
+    )
+    config = _config()
+    config.quote_reply_enabled = False
+    config.quote_race_enabled = False
+    config.name_rewrite_enabled = False
+
+    assert await turn_mod.run_turn(incoming, config=config) == "好呀"
+
+    content = client.chat.await_args.kwargs["messages"][1].content
+    assert "蓝色小鲸鱼" in content and "文字看不清" in content
+    assert "<media_analysis>" in content and "</media_analysis>" in content
+    user_rows = [
+        call.kwargs
+        for call in repo.append.await_args_list
+        if call.kwargs.get("role") == "user"
+    ]
+    assert len(user_rows) == 1
+    assert "蓝色小鲸鱼" not in user_rows[0]["content"]
+
+
+async def test_turn_pending_sticker_filename_and_recorded_name(monkeypatch) -> None:
+    from qq_bot.tools.context import current_pending_sticker
+
+    repo = _media_turn_repo()
+    _patch_media_turn(monkeypatch, repo, [])
+    original_persist_user = turn_mod.persist_user
+
+    async def persist_user_then_sticker(*args, **kwargs):
+        saved = await original_persist_user(*args, **kwargs)
+        current_pending_sticker.set(("跳舞", b"GIF89a", "dance.gif"))
+        return saved
+
+    monkeypatch.setattr(turn_mod, "persist_user", persist_user_then_sticker)
+    reply = FakeReply()
+    incoming = _incoming(reply)
+    config = _config()
+    config.quote_reply_enabled = False
+    config.quote_race_enabled = False
+    config.name_rewrite_enabled = False
+
+    await turn_mod.run_turn(incoming, config=config)
+
+    assert ("image", "dance.gif") in reply.sent
+    assistant_rows = [
+        call.kwargs
+        for call in repo.append.await_args_list
+        if call.kwargs.get("role") == "assistant"
+    ]
+    assert assistant_rows[-1]["images"] == [{"type": "sticker", "name": "跳舞"}]
+
+
+async def test_turn_keeps_search_stickers_when_catalog_has_no_match(
+    monkeypatch,
+) -> None:
+    repo = _media_turn_repo()
+    repo.list_stickers = AsyncMock(
+        return_value=[{"name": "新表情", "tags": [], "description": ""}]
+    )
+    _patch_media_turn(monkeypatch, repo, [])
+    captured: list[tuple[str, ...]] = []
+
+    def fake_schema(*names):
+        captured.append(names)
+        return []
+
+    monkeypatch.setattr(turn_mod, "get_tools_schema", fake_schema)
+    config = _config()
+    config.quote_reply_enabled = False
+    config.quote_race_enabled = False
+    config.name_rewrite_enabled = False
+    await turn_mod.run_turn(_incoming(FakeReply()), config=config)
+
+    assert captured
+    assert "search_stickers" in captured[0]
+    assert "send_sticker" in captured[0]

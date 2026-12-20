@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from . import media_repository
 from .memory_config import get_memory_config
 from .token_est import estimate_tokens
 
@@ -26,6 +27,87 @@ JointSummaryFn = Callable[["SummaryBatch"], Awaitable["JointSummary | None"]]
 _LOCK_NAMESPACE = "memory_compress"
 _IDENTITY_TAG = re.compile(r"<user identity[^>]*/>\s*")
 _REBUILD_LIMIT = 300  # 全量重建时回看的最多消息数，避免无界扫描
+
+_MEDIA_SUMMARY_LIMIT = 400
+_MEDIA_OCR_LIMIT = 300
+_MEDIA_USE_LIMIT = 60
+_MEDIA_USES_LIMIT = 5
+_MEDIA_CONTENT_LIMIT = 500
+
+
+def _bounded_text(value: object, limit: int) -> str:
+    text = str(value or "").strip()
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _compact_media_note(note: dict) -> dict:
+    """压缩单条附件说明，只保留理解语境所需字段，隐藏存储信息。"""
+    uses = [
+        _bounded_text(use, _MEDIA_USE_LIMIT)
+        for use in note.get("possible_uses") or []
+        if str(use).strip()
+    ][:_MEDIA_USES_LIMIT]
+    return {
+        "attachment_index": note.get("attachment_index"),
+        "kind": note.get("kind"),
+        "analysis_status": note.get("analysis_status"),
+        "visual_summary": _bounded_text(
+            note.get("visual_summary"), _MEDIA_SUMMARY_LIMIT
+        ),
+        "initial_meaning": _bounded_text(
+            note.get("initial_meaning"), _MEDIA_SUMMARY_LIMIT
+        ),
+        "possible_uses": uses,
+        "ocr": _bounded_text(note.get("ocr"), _MEDIA_OCR_LIMIT),
+        "uncertainty": _bounded_text(note.get("uncertainty"), _MEDIA_OCR_LIMIT),
+    }
+
+
+def _completed_media_observation(
+    message_id: int, note: dict
+) -> tuple[int, int, int] | None:
+    """仅已完成的分析笔记可推进摘要处理版本。"""
+    if note.get("analysis_status") != "completed":
+        return None
+    index = note.get("attachment_index")
+    version = note.get("analysis_version")
+    if index is None or version is None:
+        return None
+    try:
+        return int(message_id), int(index), int(version)
+    except (TypeError, ValueError):
+        return None
+
+
+def _late_media_payload(rows: list[dict], supplied: set[tuple[int, int]]) -> list[dict]:
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        message_id = row.get("message_id")
+        index = row.get("attachment_index")
+        if (
+            message_id is not None
+            and index is not None
+            and (int(message_id), int(index)) in supplied
+        ):
+            continue
+        sender_id = row.get("sender_id")
+        text = _IDENTITY_TAG.sub(
+            "", row.get("content") or row.get("text") or "", count=1
+        )
+        result.append(
+            {
+                "message_id": message_id,
+                "sender_id": str(sender_id) if sender_id else None,
+                "time": row.get("observed_at") or row.get("time"),
+                "text": _bounded_text(text, _MEDIA_CONTENT_LIMIT),
+                **_compact_media_note(row),
+            }
+        )
+    return result
 
 
 @dataclass(frozen=True)
@@ -51,10 +133,13 @@ class SummaryBatch:
     rebuilt: bool
     messages: list[dict]
     existing: list[dict]
+    late_media: list[dict] = field(default_factory=list)
+    media_notes: dict[int, list[dict]] = field(default_factory=dict)
 
     def as_payload(self) -> dict:
         participants: dict[str, dict] = {}
         messages = []
+        supplied_media: set[tuple[int, int]] = set()
         aliases = {
             row["external_id"]: f"m{row['id']}"
             for row in self.messages
@@ -74,6 +159,17 @@ class SummaryBatch:
                     or ("大肥鱼" if uid == "self" else "群成员"),
                     "kind": kind,
                 }
+            row_notes = self.media_notes.get(row["id"])
+            if row_notes is None:
+                row_notes = row.get("media_notes") or []
+            media_notes = []
+            for note in row_notes:
+                if not isinstance(note, dict):
+                    continue
+                media_notes.append(_compact_media_note(note))
+                index = note.get("attachment_index")
+                if index is not None:
+                    supplied_media.add((int(row["id"]), int(index)))
             messages.append(
                 {
                     "id": f"m{row['id']}",
@@ -87,6 +183,7 @@ class SummaryBatch:
                         for item in row.get("images") or []
                         if isinstance(item, dict) and isinstance(item.get("type"), str)
                     ],
+                    "media_notes": media_notes,
                     "profile_evidence_eligible": (
                         row["id"] > self.profile_after
                         and row["role"] == "user"
@@ -131,6 +228,7 @@ class SummaryBatch:
             "participants": list(participants.values()),
             "previous_profiles": profiles,
             "messages": messages,
+            "late_media": _late_media_payload(self.late_media, supplied_media),
         }
 
 
@@ -282,6 +380,37 @@ async def _compress_joint(  # noqa: PLR0913 -- 摘要与画像有各自覆盖范
         messages = sorted(combined.values(), key=lambda row: row["id"])
     covers_from = 1 if rebuilt else max(messages[0]["id"], last_covered + 1)
     covers_to = messages[-1]["id"]
+    notes = await media_repository.message_media_notes(
+        repo.pool, [int(row["id"]) for row in messages]
+    )
+    supplied_media = {
+        (int(message_id), int(note["attachment_index"]))
+        for message_id, items in notes.items()
+        for note in items
+        if note.get("attachment_index") is not None
+    }
+    late_rows = await media_repository.late_media_notes(
+        repo.pool, group_id, last_covered, limit=30
+    )
+    late_media = [
+        row
+        for row in late_rows
+        if (int(row["message_id"]), int(row["attachment_index"])) not in supplied_media
+    ]
+    observations: dict[tuple[int, int], int] = {}
+    for message_id, items in notes.items():
+        for note in items:
+            observation = _completed_media_observation(int(message_id), note)
+            if observation is not None:
+                observations[(observation[0], observation[1])] = observation[2]
+    for row in late_media:
+        observation = _completed_media_observation(int(row["message_id"]), row)
+        if observation is not None:
+            observations[(observation[0], observation[1])] = observation[2]
+    media_observations = [
+        (message_id, index, version)
+        for (message_id, index), version in sorted(observations.items())
+    ]
     affected = sorted(
         {
             str(row["sender_id"])
@@ -312,6 +441,8 @@ async def _compress_joint(  # noqa: PLR0913 -- 摘要与画像有各自覆盖范
         rebuilt=rebuilt,
         messages=messages,
         existing=existing,
+        late_media=late_media,
+        media_notes=notes,
     )
     result = await summarize(batch)
     if result is None or not result.group_summary.strip():
@@ -327,6 +458,7 @@ async def _compress_joint(  # noqa: PLR0913 -- 摘要与画像有各自覆盖范
         batch_id=batch.batch_id,
         covers_from_at=times[0] if times else None,
         covers_to_at=times[1] if times else None,
+        media_observations=media_observations,
     )
     if applied is None:
         return None

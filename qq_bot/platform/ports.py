@@ -16,6 +16,7 @@ class MediaRef:
     kind: Literal["image", "video"]
     data: bytes | None = None
     url: str | None = None
+    quoted: bool = False  # 引用里的附件用于理解当前消息，不产生新的采集记录
 
 
 @dataclass(frozen=True)

@@ -14,6 +14,7 @@ from .recall_memory import recall_memory
 from .registry import TOOLS, get_tools_schema, register_tool
 from .save_glossary import save_glossary
 from .save_memory import save_memory
+from .search_stickers import search_stickers
 from .search_tool import search
 from .send_sticker import send_sticker
 from .set_my_name import set_my_name
@@ -35,6 +36,7 @@ __all__ = [
     "save_glossary",
     "save_memory",
     "search",
+    "search_stickers",
     "send_sticker",
     "set_my_name",
     "watch_video",

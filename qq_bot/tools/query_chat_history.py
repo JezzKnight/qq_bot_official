@@ -52,6 +52,41 @@ def _resolve_date(date_input: str) -> str | None:
     return None
 
 
+def _bounded(text: object, limit: int) -> str:
+    value = str(text or "").strip()
+    if len(value) > limit:
+        return value[:limit] + "…"
+    return value
+
+
+def _format_media_notes(notes: list[dict]) -> str:
+    """把附件视觉说明压缩成简短文本；未完成/失败状态明确标注。"""
+    parts: list[str] = []
+    for note in notes:
+        status = note.get("analysis_status")
+        if status == "completed":
+            pieces: list[str] = []
+            visual = _bounded(note.get("visual_summary"), 120)
+            if visual:
+                pieces.append(visual)
+            uses = [
+                _bounded(use, 30)
+                for use in note.get("possible_uses") or []
+                if str(use).strip()
+            ][:3]
+            if uses:
+                pieces.append("可能用途：" + "、".join(uses))
+            ocr = _bounded(note.get("ocr"), 80)
+            if ocr:
+                pieces.append("图中文字：" + ocr)
+            parts.append("；".join(pieces) if pieces else "已完成识别")
+        elif status == "failed":
+            parts.append("识别失败")
+        else:
+            parts.append("识别中")
+    return " ".join(parts)
+
+
 def _format_messages(rows: list[dict], date_str: str) -> str:
     """将数据库行格式化为 AI 易读的文本"""
     if not rows:
@@ -70,13 +105,16 @@ def _format_messages(rows: list[dict], date_str: str) -> str:
         if len(content) > 500:
             content = content[:500] + "..."
 
+        media = _format_media_notes(r.get("media_notes") or [])
+        tail = f" [图片: {media}]" if media else ""
+
         if role == "user":
             label = name or "用户"
-            lines.append(f"[{time_part}] {label}: {content}")
+            lines.append(f"[{time_part}] {label}: {content}{tail}")
         elif role == "assistant":
-            lines.append(f"[{time_part}] assistant: {content}")
+            lines.append(f"[{time_part}] assistant: {content}{tail}")
         elif role == "tool":
-            lines.append(f"[{time_part}] [工具返回]: {content}")
+            lines.append(f"[{time_part}] [工具返回]: {content}{tail}")
         elif role == "system":
             continue  # system prompt 不展示
 

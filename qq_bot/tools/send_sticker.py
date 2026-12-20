@@ -14,21 +14,22 @@ from .registry import register_tool
     description=(
         "发送一个表情包。\n\n"
         "## 何时调用\n"
-        "当对话情绪或场景与某个表情包的描述匹配时调用，例如无语、震惊、被要求跳舞、"
-        "讨论食物（等饭）、自夸（最强）、被反复追问（干嘛猫）、伸手讨 token（token来）、戳人（戳戳）。"
+        "需要发表情时，先用 search_stickers(query=...) 检索，再用返回结果里完整的 name 调用本工具。"
+        "例如无语、震惊、被要求跳舞、讨论食物（等饭）、自夸（最强）、被反复追问（干嘛猫）、"
+        "伸手讨 token（token来）、戳人（戳戳）。"
         "不要每轮都发，只在真正贴合语境时用；表情包不能替代回答。\n\n"
         "## 规则\n"
         "- 每轮最多一次；已安排过再调用会被拒绝。\n"
         "- 表情包会在你本轮的文字回复**之后**发出，所以文字里不要写「（发了个表情）」之类的话。\n"
-        "- name 用表情包目录里的名称或标签（如「等饭」「无语」），不要用文件名。\n"
-        "- 部分表情需要配合台词，按目录里的描述在正文中说出来。\n"
+        "- name 必须使用 search_stickers 返回或本轮提示词表情包目录里的完整名称，不要用文件名或自行猜名。\n"
+        "- 部分表情需要配合台词，按描述在正文中说出来。\n"
     ),
     parameters={
         "type": "object",
         "properties": {
             "name": {
                 "type": "string",
-                "description": "表情包名称（或标签），取自本轮提示词里的表情包目录",
+                "description": "表情包完整名称，取自 search_stickers 返回值或本轮提示词里的表情包目录",
             }
         },
         "required": ["name"],
@@ -54,6 +55,7 @@ async def send_sticker(name: str) -> str:
     if not path.is_relative_to(base) or not path.is_file():
         return "该表情包文件不可用"
 
-    current_pending_sticker.set((str(row["name"]), path.read_bytes()))
+    # 保留原始字节（含 GIF），不做任何格式转换；文件名随队列一起保存。
+    current_pending_sticker.set((str(row["name"]), path.read_bytes(), path.name))
     await repo.bump_sticker_usage(int(row["id"]))
     return f"已安排在本轮文字回复之后发送「{row['name']}」"

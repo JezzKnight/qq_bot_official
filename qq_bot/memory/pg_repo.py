@@ -17,7 +17,7 @@ import asyncpg
 
 from qq_bot.ai.types import ChatMessage
 
-from . import profile_repository
+from . import media_repository, profile_repository
 from .profiles import JointSummary, ProfileUpdate
 from .token_est import estimate_tokens
 
@@ -208,7 +208,7 @@ class PgRepository:
         """群内可见记录，按观察时间截断并保留原始顺序。"""
         rows = await self.pool.fetch(
             f"""
-            SELECT role, sender_name, sender_id, content, tool_call_id, tool_calls,
+            SELECT id, role, sender_name, sender_id, content, tool_call_id, tool_calls,
                    external_id, speaker_kind, mentions, reply_to, images,
                    coalesce(observed_at, created_at) AS observed_at
               FROM messages
@@ -222,7 +222,14 @@ class PgRepository:
             before,
             exclude_external_id,
         )
-        return [self._to_message(r) for r in reversed(rows)]
+        ordered = list(reversed(rows))
+        messages = [self._to_message(r) for r in ordered]
+        ids = [int(r["id"]) for r in ordered]
+        if ids:
+            notes = await media_repository.message_media_notes(self.pool, ids)
+            for message, message_id in zip(messages, ids, strict=True):
+                message.media_notes = notes.get(message_id) or None
+        return messages
 
     async def message_id_for_external(
         self, thread_id: int, external_id: str
@@ -253,7 +260,7 @@ class PgRepository:
             return []
         rows = await self.pool.fetch(
             f"""
-            SELECT role, sender_name, content, created_at
+            SELECT id, role, sender_name, content, created_at
               FROM messages
              WHERE ($1::text IS NULL OR group_id = $1)
                AND ($2::bigint IS NULL OR thread_id = $2)
@@ -266,12 +273,17 @@ class PgRepository:
             date_str,
             limit,
         )
+        ids = [int(r["id"]) for r in rows]
+        notes = (
+            await media_repository.message_media_notes(self.pool, ids) if ids else {}
+        )
         return [
             {
                 "role": r["role"],
                 "sender_name": r["sender_name"],
                 "content": r["content"],
                 "created_at": r["created_at"].isoformat(),
+                "media_notes": notes.get(int(r["id"])) or [],
             }
             for r in rows
         ]
@@ -497,6 +509,7 @@ class PgRepository:
         batch_id: str,
         covers_from_at: datetime | None = None,
         covers_to_at: datetime | None = None,
+        media_observations: list[tuple[int, int, int]] | None = None,
     ) -> int | None:
         """摘要、画像证据和游标一次提交；冲突时返回 None，不覆盖其他批次。"""
         async with self.pool.acquire() as conn, conn.transaction():
@@ -565,6 +578,8 @@ class PgRepository:
                 covers_to,
                 batch_id,
             )
+            if media_observations:
+                await media_repository.mark_media_summarized(conn, media_observations)
             return applied
 
     async def save_explicit_profile(  # noqa: PLR0913 -- 本人声明与来源消息一起写入
@@ -951,7 +966,7 @@ class PgRepository:
 
     # ── 外部身份映射（QQ 官方 openid）────────────────────
 
-    async def upsert_sticker(
+    async def upsert_sticker(  # noqa: PLR0913 -- 表情包元数据同步
         self,
         *,
         sha256: str,
@@ -959,35 +974,43 @@ class PgRepository:
         name: str,
         tags: list[str],
         description: str,
+        source: str = "manual",
     ) -> str:
-        """按 sha256 幂等导入；返回 created / updated。"""
+        """按 sha256 幂等导入；返回 created / updated。
+
+        手动文件保持优先：collected 不会覆盖已有 manual 记录，
+        而 manual 命中相同 sha256 时可以接管 collected 记录。
+        """
         async with self.pool.acquire() as conn, conn.transaction():
             exists = await conn.fetchval(
                 "SELECT 1 FROM stickers WHERE sha256 = $1", sha256
             )
             await conn.execute(
                 """
-                INSERT INTO stickers (sha256, path, name, tags, description)
-                VALUES ($1, $2, $3, $4, $5)
+                INSERT INTO stickers (sha256, path, name, tags, description, source)
+                VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (sha256) DO UPDATE SET
                     path = EXCLUDED.path,
                     name = EXCLUDED.name,
                     tags = EXCLUDED.tags,
                     description = EXCLUDED.description,
+                    source = EXCLUDED.source,
                     enabled = TRUE
+                WHERE stickers.source <> 'manual' OR EXCLUDED.source = 'manual'
                 """,
                 sha256,
                 path,
                 name,
                 tags,
                 description,
+                source,
             )
             return "updated" if exists else "created"
 
     async def list_stickers(self) -> list[dict[str, Any]]:
         rows = await self.pool.fetch(
             """
-            SELECT id, sha256, path, name, tags, description, enabled,
+            SELECT id, sha256, path, name, tags, description, source, enabled,
                    usage_count, last_used_at
               FROM stickers
              WHERE enabled
@@ -999,7 +1022,8 @@ class PgRepository:
     async def get_sticker_by_name(self, name: str) -> dict[str, Any] | None:
         row = await self.pool.fetchrow(
             """
-            SELECT id, sha256, path, name, tags, description, enabled, usage_count
+            SELECT id, sha256, path, name, tags, description, source, enabled,
+                   usage_count
               FROM stickers
              WHERE lower(name) = lower($1) AND enabled
              LIMIT 1
@@ -1016,9 +1040,10 @@ class PgRepository:
         )
 
     async def disable_stickers_except(self, paths: list[str]) -> int:
-        """把磁盘上已不存在的表情标记为停用（不删除记录，便于恢复）。"""
+        """只停用不再存在的手动表情，保留 collected 记录（不删除，便于恢复）。"""
         status = await self.pool.execute(
-            "UPDATE stickers SET enabled = FALSE WHERE NOT (path = ANY($1::text[]))",
+            "UPDATE stickers SET enabled = FALSE "
+            "WHERE source = 'manual' AND NOT (path = ANY($1::text[]))",
             paths,
         )
         return int(status.split()[-1])

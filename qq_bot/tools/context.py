@@ -32,8 +32,8 @@ current_images: contextvars.ContextVar[list[ImageData] | None] = contextvars.Con
 current_videos: contextvars.ContextVar[list[MediaRef] | None] = contextvars.ContextVar(
     "current_videos", default=None
 )
-# 本轮待发送的表情包 (name, bytes)：工具只入队，handler 在文字之后真正发出，
+# 本轮待发送的表情包 (name, bytes, filename)：工具只入队，handler 在文字之后真正发出，
 # 保证"先说话再发表情"的顺序（工具执行时文字还没生成完）
-current_pending_sticker: contextvars.ContextVar[tuple[str, bytes] | None] = (
+current_pending_sticker: contextvars.ContextVar[tuple[str, bytes, str] | None] = (
     contextvars.ContextVar("current_pending_sticker", default=None)
 )

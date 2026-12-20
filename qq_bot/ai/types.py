@@ -32,6 +32,7 @@ class ChatMessage:
     reply_to: str | None = None
     observed_at: datetime | None = None
     media_types: list[str] | None = None  # 已入库附件的类型，不含文件内容或下载地址
+    media_notes: list[dict] | None = None  # 关联的视觉理解结果
 
 
 @dataclass

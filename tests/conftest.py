@@ -62,6 +62,7 @@ async def db(pg_pool):
         await conn.execute(
             "TRUNCATE messages, threads, user_names, group_members, users, "
             "group_summaries, memories, glossary_terms, stickers, video_notes, "
+            "media_assets, message_media, "
             "user_profile_attributes, user_profile_evidence, group_profile_progress "
             "RESTART IDENTITY CASCADE"
         )
@@ -77,6 +78,7 @@ async def repo(pg_pool):
         await conn.execute(
             "TRUNCATE messages, threads, user_names, group_members, users, "
             "group_summaries, memories, glossary_terms, stickers, video_notes, "
+            "media_assets, message_media, "
             "user_profile_attributes, user_profile_evidence, group_profile_progress "
             "RESTART IDENTITY CASCADE"
         )
