@@ -1,13 +1,15 @@
-"""QQ 官方平台的指令处理（help / reset / usage / model / whoami / reboot）。"""
+"""QQ 官方平台的指令处理（help / reset / usage / model / whoami / reboot / balance）"""
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+import httpx
 from nonebot import get_plugin_config
 
 from qq_bot.ai.model_registry import get_registry
@@ -21,20 +23,25 @@ from qq_bot.services.session_store import get_session_model, set_session_model
 if TYPE_CHECKING:
     from qq_bot.platform.qqbot.reply import QQReply
 
+logger = logging.getLogger(__name__)
+
 HELP_TEXT = """能用这些指令
 /help 显示本帮助
 /reset 清除你自己的对话记忆
-/reset group 清空本群摘要（仅管理员）
 /reset all 清空本群摘要和所有成员的记忆（仅管理员）
 /usage 查看今日 token 用量
+/balance 查看 DeepSeek 余额
 /model [模型名] 查看或切换模型
 /whoami 查看机器人记录的你的信息
 /reboot 重启机器人（仅管理员）"""
 
+DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+BALANCE_TIMEOUT = 10.0
+# 已下线的群摘要清理参数：必须显式拒绝，不能落回个人 /reset 误清个人记忆
+_RETIRED_GROUP_RESET_MODES = frozenset({"group", "群", "群摘要"})
 
-async def handle_command(
-    event: Any, reply: QQReply, repo: Any
-) -> None:
+
+async def handle_command(event: Any, reply: QQReply, repo: Any) -> None:
     """解析并执行指令；未知指令给友好提示。"""
     try:
         text = event.get_message().extract_plain_text()
@@ -44,29 +51,20 @@ async def handle_command(
 
     if name in ("", "help"):
         await reply.passive(HELP_TEXT)
-        return
-
-    if name in ("reset", "clear", "重置对话", "清除记忆"):
+    elif name in ("reset", "clear", "重置对话", "清除记忆"):
         await _reset(event, reply, repo, args)
-        return
-
-    if name in ("usage", "用量", "今日用量", "今日token"):
+    elif name in ("usage", "用量", "今日用量", "今日token"):
         await _usage(reply, repo)
-        return
-
-    if name in ("model", "模型", "切换模型"):
+    elif name in ("balance", "余额"):
+        await _balance(reply)
+    elif name in ("model", "模型", "切换模型"):
         await _model(event, reply, args)
-        return
-
-    if name in ("whoami", "我是谁"):
+    elif name in ("whoami", "我是谁"):
         await _whoami(event, reply, repo)
-        return
-
-    if name in ("reboot", "重启", "重启服务"):
+    elif name in ("reboot", "重启", "重启服务"):
         await _reboot(event, reply)
-        return
-
-    await reply.passive(f"没有 /{name} 这个指令 发 /help 看看")
+    else:
+        await reply.passive(f"没有 /{name} 这个指令 发 /help 看看")
 
 
 def _admin_openids() -> set[str]:
@@ -74,18 +72,23 @@ def _admin_openids() -> set[str]:
     return {x.strip() for x in config.admin_openids.split(",") if x.strip()}
 
 
-async def _reset(
-    event: Any, reply: QQReply, repo: Any, args: str = ""
-) -> None:
+async def _reset(event: Any, reply: QQReply, repo: Any, args: str = "") -> None:
+    mode = args.strip().lower()
+    if mode in _RETIRED_GROUP_RESET_MODES:
+        await reply.passive(
+            "/reset group 已下线，不再支持单独清理群摘要。"
+            "个人记忆请直接发 /reset（不带参数）。"
+        )
+        return
+
     if repo is None:
         await reply.passive("记忆库暂时不可用 稍后再试")
         return
     incoming = qq_from_event(event, reply=reply)
     uid = incoming.user_key
     gid = incoming.group_key
-    mode = args.strip().lower()
 
-    if mode in ("group", "群", "群摘要", "all", "全部"):
+    if mode in ("all", "全部"):
         if gid is None:
             await reply.passive("这个操作只能在群聊里用")
             return
@@ -93,18 +96,15 @@ async def _reset(
             await reply.passive("你没有权限执行此操作")
             return
         deleted_summary = await repo.clear_group_summaries(gid)
-        if mode in ("all", "全部"):
-            threads, messages = await repo.clear_group_threads(gid)
-            memories = await repo.clear_group_memories(gid)
-            text = (
-                f"已清空本群摘要（{deleted_summary} 条）"
-                f"和所有成员的对话记忆（{threads} 个线程 / {messages} 条消息）"
-            )
-            if memories:
-                text += f"，群公共记忆 {memories} 条"
-            await reply.passive(text)
-        else:
-            await reply.passive(f"已清空本群摘要（{deleted_summary} 条）")
+        threads, messages = await repo.clear_group_threads(gid)
+        memories = await repo.clear_group_memories(gid)
+        text = (
+            f"已清空本群摘要（{deleted_summary} 条）"
+            f"和所有成员的对话记忆（{threads} 个线程 / {messages} 条消息）"
+        )
+        if memories:
+            text += f"，群公共记忆 {memories} 条"
+        await reply.passive(text)
         return
 
     thread_id = await repo.ensure_thread(
@@ -112,6 +112,105 @@ async def _reset(
     )
     deleted = await repo.clear_thread(thread_id)
     await reply.passive(f"已清除你的对话记忆（{deleted} 条） 其他人不受影响")
+
+
+async def _balance(reply: QQReply) -> None:
+    """查询 DeepSeek 官方余额（群聊/私聊所有人可用，不依赖记忆库）。"""
+    body = await fetch_deepseek_balance()
+    await reply.passive(body)
+
+
+async def fetch_deepseek_balance() -> str:
+    """调用官方余额接口并格式化为中文文本；失败时返回安全提示，不泄露密钥或原始响应。"""
+    api_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+    if not api_key:
+        return "未配置 DEEPSEEK_API_KEY，暂时无法查询余额"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(BALANCE_TIMEOUT)) as client:
+            response = await client.get(DEEPSEEK_BALANCE_URL, headers=headers)
+    except httpx.TimeoutException:
+        logger.warning("DeepSeek 余额查询超时")
+        return "查询 DeepSeek 余额超时，请稍后再试"
+    except httpx.HTTPError as exc:
+        logger.warning("DeepSeek 余额查询网络错误 error=%s", type(exc).__name__)
+        return "查询 DeepSeek 余额失败（网络异常），请稍后再试"
+
+    return _render_balance_response(response)
+
+
+def _render_balance_response(response: httpx.Response) -> str:
+    if response.status_code != httpx.codes.OK:
+        logger.warning("DeepSeek 余额查询 HTTP %s", response.status_code)
+        return f"查询 DeepSeek 余额失败（HTTP {response.status_code}），请稍后再试"
+    try:
+        data = response.json()
+    except ValueError:
+        logger.warning("DeepSeek 余额接口返回非 JSON")
+        return "查询 DeepSeek 余额失败（返回格式异常），请稍后再试"
+    lines = format_balance(data)
+    if lines is None:
+        logger.warning("DeepSeek 余额接口返回内容不符合预期")
+        return "查询 DeepSeek 余额失败（返回格式异常），请稍后再试"
+    return "\n".join(lines)
+
+
+def format_balance(data: Any) -> list[str] | None:
+    """把官方 /user/balance 响应格式化成中文行；结构不合法或为空时返回 None。"""
+    if not isinstance(data, dict):
+        return None
+    is_available = data.get("is_available")
+    if not isinstance(is_available, bool):
+        return None
+    infos = data.get("balance_infos")
+    if not isinstance(infos, list) or not infos:
+        return None
+
+    header = [
+        "DeepSeek 账户余额",
+        "当前状态：" + ("可用" if is_available else "不可用"),
+    ]
+    infos_lines: list[str] = []
+    for info in infos:
+        if not isinstance(info, dict):
+            logger.warning("DeepSeek 余额条目不是对象，已跳过")
+            continue
+        currency = info.get("currency")
+        total = _plain_balance(info.get("total_balance"))
+        granted = _plain_balance(info.get("granted_balance"))
+        topped_up = _plain_balance(info.get("topped_up_balance"))
+        if (
+            not isinstance(currency, str)
+            or not currency.strip()
+            or total is None
+            or granted is None
+            or topped_up is None
+        ):
+            logger.warning("DeepSeek 余额条目字段不完整，已跳过")
+            continue
+        code = currency.strip()
+        infos_lines.extend(
+            [
+                f"{code} 余额",
+                f"  总额：{total}",
+                f"  赠送余额：{granted}",
+                f"  充值余额：{topped_up}",
+            ]
+        )
+    if not infos_lines:
+        return None
+    return header + infos_lines
+
+
+def _plain_balance(value: Any) -> str | None:
+    """只接受非空字符串，原样保留小数位（官方字段为 decimal string）。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
 
 
 async def _usage(reply: QQReply, repo: Any) -> None:

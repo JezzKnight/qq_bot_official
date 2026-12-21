@@ -17,8 +17,6 @@ from qq_bot.memory.selection import pick_memories
 from qq_bot.memory.token_est import estimate_tokens
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from qq_bot.memory.assembler import ContextParts
     from qq_bot.platform.ports import Incoming
 
@@ -382,28 +380,4 @@ def pack_group_payload(payload: dict, system_prompt: str, budget: int) -> str:
     payload["participants"] = {
         key: value for key, value in payload["participants"].items() if key in kept
     }
-    _trim_search_results(
-        payload, system_tokens=system_tokens, budget=budget, serialize=serialize
-    )
     return serialize()
-
-
-def _trim_search_results(
-    payload: dict[str, Any],
-    *,
-    system_tokens: int,
-    budget: int,
-    serialize: Callable[[], str],
-) -> None:
-    """最终预算兜底：必要时从末尾裁剪外部资料，保留状态与查询列表。"""
-    results = payload.get("search_results")
-    if not isinstance(results, dict) or not isinstance(results.get("sources"), list):
-        return
-    trimmed = False
-    while results["sources"] and system_tokens + estimate_tokens(serialize()) > budget:
-        results["sources"].pop()
-        trimmed = True
-    if trimmed:
-        results["budget_trimmed"] = True
-        if not results["sources"]:
-            results["status"] = "empty"

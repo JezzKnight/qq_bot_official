@@ -130,14 +130,14 @@ def test_sort_by_recency_prefers_newest_and_keeps_undated_last() -> None:
     assert [item.title for item in ordered] == ["新", "旧", "无日期"]
 
 
-async def test_run_uses_deepseek_summary_only() -> None:
+async def test_run_requests_deepseek_content() -> None:
     deepseek = FakeDeepSeek()
     outcome = await _pipeline(deepseek=deepseek).run("最近英雄联盟S赛赛程")
     assert outcome.mode == "fast"
     assert outcome.error == ""
     assert outcome.items
     assert len(deepseek.calls) == 1
-    assert deepseek.calls[0]["need_content"] is False
+    assert deepseek.calls[0]["need_content"] is True
     assert "[S1]" in outcome.context
     assert len(outcome.context) <= 5000
 

@@ -172,7 +172,7 @@ class SearchPipeline:
             items = await self._provider.search(
                 query,
                 count=_FAST_RESULTS,
-                need_content=False,
+                need_content=True,
                 ori_question=question,
             )
         except Exception as exc:  # noqa: BLE001 —— provider 失败要转成工具可读错误

@@ -153,24 +153,8 @@ class AtSample:
             replies.append(message)
         self._write(create=False)
 
-    def attach_perception(self, data: dict[str, Any]) -> None:
-        """Attach optional per-turn diagnostics without changing sample v1."""
-        history = self.payload.get("perception")
-        if not isinstance(history, list):
-            history = []
-            self.payload["perception"] = history
-        history.append(data)
-        self._write(create=False)
-
 
 _active_sample: ContextVar[AtSample | None] = ContextVar("qq_at_sample", default=None)
-
-
-def add_turn_perception(data: dict[str, Any]) -> None:
-    """Record diagnostics for the currently active explicit-@ sample."""
-    sample = _active_sample.get()
-    if sample is not None:
-        sample.attach_perception(data)
 
 
 @contextmanager
