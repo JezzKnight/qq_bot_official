@@ -22,6 +22,7 @@ class SearchItem:
     score: float = 0.0
     published_date: str = ""
     source: str = "deepseek"
+    content_kind: str = "summary"
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -31,6 +32,7 @@ class SearchItem:
             "score": self.score,
             "published_date": self.published_date,
             "source": self.source,
+            "content_kind": self.content_kind,
         }
 
 

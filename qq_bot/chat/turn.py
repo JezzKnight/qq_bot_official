@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -18,6 +19,8 @@ from qq_bot.ai.types import ChatMessage
 from qq_bot.chat import quote
 from qq_bot.chat.conversation import manager as conversation_manager
 from qq_bot.chat.group_context import build_group_payload, pack_group_payload
+from qq_bot.chat.perception import PerceptionOutcome, run_perception
+from qq_bot.chat.perception_config import get_perception_config
 from qq_bot.chat.persist import persist_turn, persist_user
 from qq_bot.chat.prompt import SystemPromptParts, build_system_prompt
 from qq_bot.chat.query_mode import is_query_question
@@ -31,6 +34,7 @@ from qq_bot.chat.video_background import (
 from qq_bot.memory.assembler import ContextParts, build_context, trim_messages
 from qq_bot.memory.memory_config import get_memory_config
 from qq_bot.memory.naming import escape_for_prompt, rewrite_names
+from qq_bot.platform.qqbot.sampling import add_turn_perception
 from qq_bot.platform.reply import send_reply_chunks, split_for_reply
 from qq_bot.search.retry import RETRY_ACK, looks_insufficient
 from qq_bot.services import token_usage
@@ -94,6 +98,32 @@ def _format_media_notes(notes: list[dict[str, Any]]) -> str:
     except (TypeError, ValueError):
         body = json.dumps(notes, ensure_ascii=False, default=str)
     return f"{_MEDIA_NOTE_HEADER}{body}\n</media_analysis>"
+
+
+def _perception_active(incoming: Incoming) -> bool:
+    """Only explicit-@ normal group replies run the pre-reply perception path."""
+    return (
+        get_perception_config().enabled
+        and incoming.is_group
+        and not incoming.auto_reply
+        and incoming.mentions is not None
+        and "self" in incoming.mentions
+    )
+
+
+async def _attach_group_perception(
+    group_payload: dict[str, Any],
+) -> tuple[dict[str, Any], PerceptionOutcome]:
+    """Run perception once on the frozen snapshot, then expose compact fields."""
+    trigger = group_payload.get("trigger") or {}
+    outcome = await run_perception(
+        group_payload,
+        trigger_text=str(trigger.get("text") or ""),
+        config=get_perception_config(),
+    )
+    group_payload["perception"] = outcome.perception_for_model()
+    group_payload["search_results"] = outcome.compact_for_model()
+    return group_payload, outcome
 
 
 async def _resolve_saved_message_id(
@@ -238,6 +268,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     """执行一轮对话并返回最终回复文本。"""
     sender_name = incoming.display_name or "未知用户"
     is_group = incoming.is_group
+    perception_active = _perception_active(incoming)
     memory = await get_memory()
 
     if memory is None:
@@ -443,11 +474,25 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         current_source_message_id.set(resolved_id)
 
     media_notes = await _read_media_notes(memory, incoming, resolved_id)
+    perception: PerceptionOutcome | None = None
     if is_group and group_payload is not None:
         group_payload["trigger"]["media_notes"] = media_notes
+        if perception_active:
+            group_payload, perception = await _attach_group_perception(group_payload)
         user_content = pack_group_payload(
             group_payload, final_prompt, config.max_context_tokens
         )
+        if perception is not None:
+            perception.record_model_payload(group_payload)
+            logger.info(
+                "TURN perception status=%s search=%s sources=%d perception_ms=%d "
+                "search_ms=%d",
+                perception.status,
+                perception.search_status,
+                len(perception.sources),
+                perception.perception_ms,
+                perception.search_ms,
+            )
     elif media_notes:
         user_content += _format_media_notes(media_notes)
 
@@ -461,7 +506,6 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     messages = trim_messages(messages, config.max_context_tokens)
 
     tool_names = [
-        "search",
         "save_memory",
         "save_glossary",
         "recall_memory",
@@ -475,7 +519,10 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
     if (sticker_catalog or sticker_library_available) and incoming.caps.can_send_image:
         tool_names.extend(["search_stickers", "send_sticker"])
 
+    if perception is None:
+        tool_names = ["search", *tool_names]
     client = await get_client_for_model(model_name)
+    reply_started = time.perf_counter()
     search_called = False
     search_retried = False
     video_ack_sent = False
@@ -492,8 +539,20 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             session_id=session_id,
             temperature=model_params.temperature,
             max_tokens=model_params.max_tokens,
-            tools=get_tools_schema(*tool_names),
+            tools=get_tools_schema(*tool_names) if tool_names else None,
         )
+        if perception is not None:
+            usage_bucket = perception.usage.setdefault(
+                "reply",
+                {
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "completion_tokens": 0,
+                },
+            )
+            usage_bucket["prompt_tokens"] += int(response.prompt_tokens or 0)
+            usage_bucket["cached_tokens"] += int(response.cached_tokens or 0)
+            usage_bucket["completion_tokens"] += int(response.completion_tokens or 0)
         await token_usage.record(
             response.prompt_tokens,
             response.cached_tokens,
@@ -506,7 +565,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
         if not response.tool_calls:
             answer = response.content or ""
             if (
-                not search_retried
+                perception is None
+                and not search_retried
                 and search_called
                 and last_search_query
                 and looks_insufficient(answer)
@@ -577,7 +637,12 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             func = tc["function"]
             tool = TOOLS[func["name"]]
             args = json.loads(func["arguments"])
-            if func["name"] == "search":
+            if func["name"] == "search" and perception is not None:
+                result = (
+                    "[系统提示] 本轮前置感知已结束，不能再调用搜索；"
+                    "请基于当前可用资料回答，无法确认时说明。"
+                )
+            elif func["name"] == "search":
                 if search_called:
                     result = "[系统提示] 本轮已搜索过，直接基于现有信息回答。"
                 else:
@@ -728,6 +793,8 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
                 )
                 quote_mid = None
 
+    if perception is not None:
+        perception.actual_reply = final_content
     markdown_sent = False
     markdown = getattr(incoming.reply, "markdown", None)
     if final_content and (
@@ -762,4 +829,7 @@ async def _run_turn(  # noqa: C901, PLR0912, PLR0915 —— 迁移自 handler �
             )
     await _send_pending_sticker(incoming.reply, pending_sticker)
     await incoming.reply.finish()
+    if perception is not None:
+        perception.reply_ms = int((time.perf_counter() - reply_started) * 1000)
+        add_turn_perception(perception.as_sample())
     return assistant_text or ""

@@ -112,8 +112,11 @@ class OpenaiCompatClient:
         # 工具改为由caller传入
         if tools:
             payload["tools"] = tools
-        # 加入请求重试机制，最多尝试3次请求
-        max_retries = 3
+        # 默认保持 3 次；前置感知等单次任务可显式传 max_retries=1。
+        try:
+            max_retries = max(1, min(int(kwargs.get("max_retries", 3)), 3))
+        except (TypeError, ValueError):
+            max_retries = 3
         # 提前定义对象类型
         last_error: Exception | None = None
         resp: httpx.Response | None = None

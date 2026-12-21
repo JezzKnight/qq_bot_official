@@ -111,7 +111,11 @@ class DeepSeekSearchProvider:
             title = str(raw.get("title") or url).strip()
             summary = str(raw.get("summary") or "")
             content = str(raw.get("content") or "")
-            body = content if need_content and content else (summary or content)
+            if need_content and content:
+                body, content_kind = content, "body"
+            else:
+                body = summary or content
+                content_kind = "summary" if summary else "body"
             published_date = str(raw.get("date") or raw.get("published_date") or "")
             items.append(
                 SearchItem(
@@ -121,6 +125,7 @@ class DeepSeekSearchProvider:
                     score=_float_or_zero(raw.get("rerank_score") or raw.get("score")),
                     published_date=published_date,
                     source=str(raw.get("site_name") or "deepseek"),
+                    content_kind=content_kind,
                 )
             )
         return items

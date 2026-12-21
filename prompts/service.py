@@ -108,6 +108,11 @@ class PromptService:
         template = self._loader.load("chat/query.md")
         return self._renderer.render(template, **variables)
 
+    def get_perception_prompt(self, **variables: str) -> str:
+        """前置群聊感知提示词（chat/perception.md）。"""
+        template = self._loader.load("chat/perception.md")
+        return self._renderer.render(template, **variables)
+
     def get_agent_prompt(self, agent_name: str, **variables: str) -> str:
         """子 Agent 提示词（agents/{agent_name}.md）。"""
         template = self._loader.load(f"agents/{agent_name}.md")
