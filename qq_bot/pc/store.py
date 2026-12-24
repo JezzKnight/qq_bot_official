@@ -329,6 +329,35 @@ async def close_missing_jobs(
     return [_job(row) for row in rows]
 
 
+async def close_unstarted_jobs(
+    pool: asyncpg.Pool, device_id: int, known: set[str], min_age_seconds: float
+) -> list[Job]:
+    """复查：仍为 ``pending``、客户端没有记录且足够旧的任务标为 ``lost``。
+
+    不动 ``running``：那可能是对账之后才启动的。
+    """
+    rows = await pool.fetch(
+        f"""
+        WITH j AS (
+            UPDATE pc_jobs SET
+                state=$3, updated_at=now(), finished_at=now(), notify_state=$4
+             WHERE device_id=$1 AND state='pending'
+               AND NOT (id = ANY($2::text[]))
+               AND created_at < now() - make_interval(secs => $5)
+            RETURNING *
+        )
+        {_JOB_SELECT} FROM j JOIN pc_devices d ON d.id = j.device_id
+        ORDER BY j.created_at
+        """,
+        device_id,
+        list(known),
+        JobState.LOST.value,
+        NotifyState.PENDING.value,
+        min_age_seconds,
+    )
+    return [_job(row) for row in rows]
+
+
 async def latest_jobs(pool: asyncpg.Pool, owner: Owner) -> list[Job]:
     """每台电脑一条：正在运行的优先（之后被拒绝的请求不能盖住它），否则最新。"""
     rows = await pool.fetch(

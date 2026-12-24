@@ -90,6 +90,8 @@ class LinkLimits:
     pending_per_ip: int = 5
     sessions: int = 200
     messages_per_minute: int = 120
+    # 要大于 store.LOST_GRACE_SECONDS：对账时放过的新任务到这时再查一次
+    recheck_delay: float = 35.0
 
 
 @dataclass(frozen=True)
@@ -521,6 +523,9 @@ class PcLink:
             )
             return None
         # 从这里到写入 _current 不能有 await
+        # 查库期间就断了的连接，不能把还活着的旧会话顶掉
+        if ws.state is not State.OPEN:
+            return None
         previous = self._current.get(device.id)
         if previous is None and len(self._current) >= self._limits.sessions:
             await ws.close(CloseCode.TOO_MANY)
@@ -561,6 +566,8 @@ class PcLink:
         while True:
             raw = await session.ws.recv()
             if not self._is_current(session):
+                # 现在返回会以 1000 关闭，可能抢在替换方或 drop 给的关闭码之前
+                await session.ws.wait_closed()
                 return
             if not rate.allow(session.ws.loop.time()):
                 await session.ws.close(CloseCode.TOO_MANY)
@@ -595,10 +602,34 @@ class PcLink:
         if not self._is_current(session):
             return
         known = {r.job_id for r in message.jobs if _storable(r.job_id)}
+        synced_at = session.ws.loop.time()
         for job in await store.close_missing_jobs(self._pool, session.device_id, known):
             self._spawn(self._events.job_finished(job))
         # 对账完才算在线，下发不会和补报交叉
         session.synced = True
+        self._spawn(self._recheck(session, known, synced_at))
+
+    async def _recheck(
+        self, session: _Session, known: set[str], synced_at: float
+    ) -> None:
+        """对账时因宽限放过的任务：``run`` 写进了已断的连接，客户端又很快重连。
+
+        只处理早于本次 ``sync`` 创建的；之后下发的走的是当前会话。
+        """
+        await asyncio.sleep(self._limits.recheck_delay)
+        if not self._is_current(session):
+            return
+        jobs = await asyncio.wait_for(
+            store.close_unstarted_jobs(
+                self._pool,
+                session.device_id,
+                known,
+                session.ws.loop.time() - synced_at,
+            ),
+            self._limits.handle_timeout,
+        )
+        for job in jobs:
+            self._spawn(self._events.job_finished(job))
 
     async def _report(self, session: _Session, report: JobReport) -> None:
         if report.attachments:

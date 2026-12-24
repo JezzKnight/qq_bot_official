@@ -463,6 +463,65 @@ async def test_drop_sends_unbound(db, tmp_path) -> None:
             await server.link.run(device.id, _run("x"))
 
 
+async def test_dead_connection_does_not_replace_live_one(
+    db, tmp_path, monkeypatch
+) -> None:
+    device = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        live = await _online(server, device)
+        real = store.authenticate
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow(pool, device_id: int, token_hash: str):
+            entered.set()
+            await release.wait()
+            return await real(pool, device_id, token_hash)
+
+        monkeypatch.setattr(store, "authenticate", slow)
+        gone = await _connect(server.uri)
+        await _send(gone, _auth(device))
+        await asyncio.wait_for(entered.wait(), TIMEOUT)
+        await gone.close()
+        release.set()
+        await asyncio.sleep(0.2)
+
+        await server.link.stop(device.id, "x")
+        assert await _recv(live) == Stop(job_id="x")
+        await live.close()
+
+
+async def test_superseded_session_leaves_close_code_to_replacer(db, tmp_path) -> None:
+    device = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, device)
+        session = server.link._current.pop(device.id)
+
+        await _send(ws, Sync(programs=[], jobs=[]))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.3)
+
+        await session.ws.close(4409)
+        assert await _close_code(ws) == 4409
+
+
+async def test_recheck_closes_only_unstarted_older_jobs(db, tmp_path) -> None:
+    device = await _device(db)
+    # 刚创建就断线重连：对账的宽限会放过它
+    unsent = await _job(db, device, "m1")
+    started = await _job(db, device, "m2")
+    async with _serving(db, tmp_path, LinkLimits(recheck_delay=0.5)) as server:
+        ws = await _online(server, device)
+        assert server.events.finished == []
+        later = await _job(db, device, "m3")
+        await _send(ws, JobUpdate(job=_report(started, 1, JobState.RUNNING)))
+
+        await _eventually(lambda: len(server.events.finished) == 1)
+        assert server.events.finished[0].id == unsent
+        states = dict(await db.fetch("SELECT id, state FROM pc_jobs"))
+        assert states == {unsent: "lost", started: "running", later: "pending"}
+        await ws.close()
+
+
 # ── 7. 等待者 ─────────────────────────────────────────────
 
 
