@@ -90,7 +90,7 @@ class _Chat:
             PcRequest(owner, group, message_id or f"m{self._count}", args)
         )
         await self.service.confirm(reply)
-        return reply.text
+        return reply.full_text
 
 
 async def _device(pool, name: str = "台式机", owner: Owner = ALICE) -> store.Device:
@@ -147,8 +147,11 @@ async def test_bind_returns_usable_code(db) -> None:
 async def test_bind_when_full(db) -> None:
     for index in range(store.MAX_DEVICES):
         await _device(db, f"pc{index}")
-    text = await _Chat(db, _Link()).send("bind")
-    assert text == "最多绑 5 台 先用 /pc unbind <电脑名> 解绑一台"
+    chat = _Chat(db, _Link())
+    lines = (await chat.send("bind")).splitlines()
+    assert lines[-2] == "已绑满 5 台 只能填已有的电脑名重装 新电脑先解绑一台"
+    ticket = chat.codes.consume(decode_bind_string(lines[-1]).c)
+    assert ticket is not None
 
 
 async def test_run_accepted_with_notice(db) -> None:
@@ -359,3 +362,13 @@ async def test_carried_result_waits_for_successful_reply(db) -> None:
     assert (await service.handle(request)).carried == ("j1",)
     # 回复没发出去就不确认，下次还能看到
     assert (await service.handle(request)).carried == ("j1",)
+
+
+async def test_rejected_job_shows_reason(db) -> None:
+    device = await _device(db)
+    link = _Link(online={device.id})
+    chat = _Chat(db, link)
+    await chat.send("run demo", message_id="r")
+    job_id = store.job_id_for(ALICE.bot_id, "r")
+    await store.reject_job(db, device.id, job_id, "电脑锁屏了")
+    assert "  上次 示例任务 被拒绝\n  电脑锁屏了" in await chat.send("")

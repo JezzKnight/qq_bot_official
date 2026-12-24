@@ -156,3 +156,22 @@ def test_long_texts_are_truncated() -> None:
     data.update(detail="d" * 500, summary="s" * 900)
     report = p.JobReport.model_validate(data)
     assert (len(report.detail), len(report.summary)) == (200, 600)
+
+
+def test_free_text_fields_are_bounded() -> None:
+    dirty = "a\x00\ud800" + "b" * 300
+    program = p.ProgramInfo(name="x", title=dirty, ready=True, note=dirty)
+    choice = p.Choice(value=dirty, title=dirty)
+    assert (len(program.title), len(program.note)) == (64, 200)
+    assert (len(choice.value), len(choice.title)) == (64, 64)
+    assert "\x00" not in program.title
+    program.title.encode("utf-8")
+    with pytest.raises(ValueError, match="job_id"):
+        p.JobReport(
+            job_id="j" * 65,
+            program="x",
+            action="start",
+            state=p.JobState.RUNNING,
+            seq=1,
+            started_at=0.0,
+        )

@@ -1,0 +1,103 @@
+"""``/pc`` 在指令插件里的接线：身份与群聊标志的传递、回复失败时的处理。"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from nonebot.adapters.qq.exception import ActionFailed, NetworkError
+from nonebot.drivers import Response
+
+from qq_bot.pc.binding import Owner
+from qq_bot.pc.service import PcReply, PcRequest
+
+CARRIED = PcReply("本次回复", "旧结果", ("j1",))
+
+
+def _rejected() -> ActionFailed:
+    return ActionFailed(Response(400, content=b'{"code": 40034006}'))
+
+
+@pytest.fixture
+def commands():
+    import nonebot
+
+    nonebot.init(_env_file=None)
+    from qq_bot.plugins.qqbot_official import commands as module
+
+    return module
+
+
+def _setup(
+    commands, monkeypatch, result: PcReply, *, group: str | None = None
+) -> SimpleNamespace:
+    runtime = SimpleNamespace(
+        handle=AsyncMock(return_value=result), confirm=AsyncMock()
+    )
+    incoming = SimpleNamespace(user_key="openid", group_key=group, message_id="m1")
+    monkeypatch.setattr(commands, "pc_runtime", runtime)
+    monkeypatch.setattr(commands, "qq_from_event", lambda *_a, **_k: incoming)
+    return runtime
+
+
+def _event(text: str) -> SimpleNamespace:
+    message = SimpleNamespace(extract_plain_text=lambda: text)
+    return SimpleNamespace(get_message=lambda: message)
+
+
+@pytest.mark.parametrize(("group", "is_group"), [(None, False), ("g1", True)])
+async def test_identity_and_group_flag(commands, monkeypatch, group, is_group) -> None:
+    runtime = _setup(commands, monkeypatch, PcReply("好"), group=group)
+    reply = SimpleNamespace(passive=AsyncMock())
+    await commands.handle_command(_event("/pc run demo"), reply, None, bot_id="b9")
+    runtime.handle.assert_awaited_once_with(
+        PcRequest(Owner("b9", "openid"), is_group, "m1", "run demo")
+    )
+    reply.passive.assert_awaited_once_with("好")
+
+
+async def test_empty_reply_is_not_sent(commands, monkeypatch) -> None:
+    runtime = _setup(commands, monkeypatch, PcReply(""))
+    reply = SimpleNamespace(passive=AsyncMock())
+    await commands._pc(None, reply, "", "b9")
+    reply.passive.assert_not_awaited()
+    runtime.confirm.assert_not_awaited()
+
+
+async def test_carried_results_are_sent_with_body(commands, monkeypatch) -> None:
+    runtime = _setup(commands, monkeypatch, CARRIED)
+    reply = SimpleNamespace(passive=AsyncMock())
+    await commands._pc(None, reply, "", "b9")
+    reply.passive.assert_awaited_once_with("旧结果\n\n本次回复")
+    runtime.confirm.assert_awaited_once_with(CARRIED)
+
+
+async def test_rejected_carried_results_are_dropped(commands, monkeypatch) -> None:
+    runtime = _setup(commands, monkeypatch, CARRIED)
+    reply = SimpleNamespace(passive=AsyncMock(side_effect=[_rejected(), None]))
+    await commands._pc(None, reply, "", "b9")
+    assert [call.args[0] for call in reply.passive.await_args_list] == [
+        "旧结果\n\n本次回复",
+        "本次回复",
+    ]
+    runtime.confirm.assert_awaited_once_with(CARRIED)
+
+
+@pytest.mark.parametrize(
+    ("result", "failure"),
+    [
+        (CARRIED, NetworkError("x")),
+        (CARRIED, TimeoutError()),
+        (PcReply("本次回复"), _rejected()),
+    ],
+)
+async def test_unsent_reply_is_not_confirmed(
+    commands, monkeypatch, result, failure
+) -> None:
+    runtime = _setup(commands, monkeypatch, result)
+    reply = SimpleNamespace(passive=AsyncMock(side_effect=failure))
+    with pytest.raises(type(failure)):
+        await commands._pc(None, reply, "", "b9")
+    assert reply.passive.await_count == 1
+    runtime.confirm.assert_not_awaited()

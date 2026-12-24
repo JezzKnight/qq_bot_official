@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from nonebot import get_plugin_config
+from nonebot.adapters.qq.exception import ActionFailed
 
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat.commands import parse_command
@@ -136,7 +137,15 @@ async def _pc(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
     )
     if not result.text:
         return
-    await reply.passive(result.text)
+    try:
+        await reply.passive(result.full_text)
+    except ActionFailed as error:
+        if not result.earlier:
+            raise
+        # 带出的旧结果可能让整条被拒（如内容违规）：丢掉它，保住本次回复。
+        # 超时和网络错误不走这里，旧结果留到下次
+        logger.warning("带未送达结果的回复被拒 code=%s，只发正文", error.code)
+        await reply.passive(result.text)
     await pc_runtime.confirm(result)
 
 

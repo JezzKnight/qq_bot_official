@@ -73,10 +73,19 @@ class PcRequest:
 
 @dataclass(frozen=True)
 class PcReply:
-    """``text`` 为空表示不回复；``carried`` 是顺带告知的未送达任务号。"""
+    """指令的回复。``text`` 是正文，为空表示不回复。
+
+    ``earlier`` 是顺带告知的未送达结果，``carried`` 是它们的任务号。两者分开，
+    合并发送被平台拒绝时可以只发正文。
+    """
 
     text: str
+    earlier: str = ""
     carried: tuple[str, ...] = ()
+
+    @property
+    def full_text(self) -> str:
+        return f"{self.earlier}\n\n{self.text}" if self.earlier else self.text
 
 
 class LinkPort(Protocol):
@@ -177,7 +186,7 @@ class PcService:
         if not text or not failed:
             return PcReply(text)
         earlier = "\n".join(result_text(job) for job in failed)
-        return PcReply(f"{earlier}\n\n{text}", tuple(job.id for job in failed))
+        return PcReply(text, earlier, tuple(job.id for job in failed))
 
     async def confirm(self, reply: PcReply) -> None:
         for job_id in reply.carried:
@@ -208,12 +217,17 @@ class PcService:
 
     async def _bind(self, request: PcRequest) -> str:
         devices = await store.list_devices(self._pool, request.owner)
-        if len(devices) >= store.MAX_DEVICES:
-            return f"最多绑 {store.MAX_DEVICES} 台 先用 /pc unbind <电脑名> 解绑一台"
+        # 满了也签发：同名重绑是重装，不占新名额；新名字由连接服务拒绝
+        full = (
+            f"已绑满 {store.MAX_DEVICES} 台 只能填已有的电脑名重装 新电脑先解绑一台\n"
+            if len(devices) >= store.MAX_DEVICES
+            else ""
+        )
         code = self._codes.issue(request.owner, request.message_id)
         return (
             "在电脑客户端里粘贴下面这串 10 分钟内有效 只能用一次\n"
             "别人发给你的绑定串不要用 用了对方就能操作你的电脑\n"
+            + full
             + encode_bind_string(self._address, self._fingerprint, code)
         )
 
@@ -446,4 +460,7 @@ class PcService:
         text = f"上次 {job.title} {_PAST.get(job.state, job.state.value)}"
         if job.state in TIMED_STATES and job.finished_at is not None:
             text += f" 用时 {format_duration(job.finished_at - job.created_at)}"
+        # 拒绝不走结果回报，原因只能在这里看到
+        if job.state is JobState.REJECTED and job.summary:
+            return [text, job.summary]
         return [text]

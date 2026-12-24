@@ -38,6 +38,10 @@ MAX_ACTIONS = 20
 MAX_PARAMS = 10
 DETAIL_LIMIT = 200
 SUMMARY_LIMIT = 600
+TITLE_LIMIT = 64
+NOTE_LIMIT = 200
+CHOICE_VALUE_LIMIT = 64
+MAX_JOB_ID_LENGTH = 64
 PARAM_TYPES = ("int", "bool", "choice")
 
 _MAX_DEVICE_ID = 2**63 - 1
@@ -110,6 +114,19 @@ def _clip_summary(value: str) -> str:
     return _clip(value, SUMMARY_LIMIT)
 
 
+def _clip_title(value: str) -> str:
+    return _clip(value, TITLE_LIMIT)
+
+
+def _clip_note(value: str) -> str:
+    return _clip(value, NOTE_LIMIT)
+
+
+def _clip_choice_value(value: str) -> str:
+    return _clip(value, CHOICE_VALUE_LIMIT)
+
+
+Title = Annotated[str, AfterValidator(_clip_title)]
 DeviceName = Annotated[str, AfterValidator(_check_display_name)]
 ProgramName = Annotated[str, AfterValidator(_check_program_name)]
 Identifier = Annotated[str, Field(pattern=r"^[a-z0-9_]{1,32}$")]
@@ -125,13 +142,13 @@ class _Model(BaseModel):
 
 
 class Choice(_Model):
-    value: str
-    title: str
+    value: Annotated[str, AfterValidator(_clip_choice_value)]
+    title: Title
 
 
 class ParamSpec(_Model):
     name: Identifier
-    title: str
+    title: Title
     type: str
     required: bool
     default: ParamValue | None = None
@@ -151,7 +168,7 @@ class ParamSpec(_Model):
 
 class ActionInfo(_Model):
     name: Identifier
-    title: str
+    title: Title
     description: str
     default: bool
     params: list[ParamSpec] = Field(default_factory=list, max_length=MAX_PARAMS)
@@ -159,9 +176,9 @@ class ActionInfo(_Model):
 
 class ProgramInfo(_Model):
     name: ProgramName
-    title: str
+    title: Title
     ready: bool
-    note: str
+    note: Annotated[str, AfterValidator(_clip_note)]
     actions: list[ActionInfo] = Field(default_factory=list, max_length=MAX_ACTIONS)
 
 
@@ -188,7 +205,7 @@ class Attachment(_Model):
 
 
 class JobReport(_Model):
-    job_id: str
+    job_id: Annotated[str, Field(max_length=MAX_JOB_ID_LENGTH)]
     program: str
     action: str
     state: JobState
