@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
+
+import pytest
 
 from qq_bot.pc import store
 from qq_bot.pc.binding import BindingCodes, Owner, hash_secret
-from qq_bot.pc.link import DeviceOffline, DeviceTimeout, SessionView
+from qq_bot.pc.link import (
+    DeviceOffline,
+    DeviceTimeout,
+    SessionView,
+    ShotBusy,
+    ShotFailed,
+)
 from qq_bot.pc.protocol import (
     ActionInfo,
     JobReport,
@@ -14,6 +23,7 @@ from qq_bot.pc.protocol import (
     ProgramInfo,
     Run,
     RunResult,
+    Shot,
     decode_bind_string,
 )
 from qq_bot.pc.service import (
@@ -21,6 +31,7 @@ from qq_bot.pc.service import (
     NO_JOB,
     NOT_BOUND,
     PRIVATE_ONLY,
+    PcReply,
     PcRequest,
     PcService,
 )
@@ -41,11 +52,13 @@ class _Link:
     runs: list[tuple[int, Run]] = field(default_factory=list)
     stops: list[tuple[int, str]] = field(default_factory=list)
     drops: list[int] = field(default_factory=list)
+    screenshot: set[int] = field(default_factory=set)
+    shots: list[tuple[int, Shot]] = field(default_factory=list)
 
     def session(self, device_id: int) -> SessionView | None:
         if device_id not in self.online:
             return None
-        return SessionView((PROGRAM,), 0.0)
+        return SessionView((PROGRAM,), 0.0, device_id in self.screenshot)
 
     async def run(self, device_id: int, message: Run) -> RunResult:
         self.runs.append((device_id, message))
@@ -59,6 +72,12 @@ class _Link:
         self.stops.append((device_id, job_id))
         if self.failure is not None:
             raise self.failure
+
+    async def shot(self, device_id: int, message: Shot) -> bytes:
+        self.shots.append((device_id, message))
+        if self.failure is not None:
+            raise self.failure
+        return b"jpeg-bytes"
 
     async def drop(self, device_id: int, *, unbound: bool) -> None:
         assert unbound
@@ -372,3 +391,56 @@ async def test_rejected_job_shows_reason(db) -> None:
     job_id = store.job_id_for(ALICE.bot_id, "r")
     await store.reject_job(db, device.id, job_id, "电脑锁屏了")
     assert "  上次 示例任务 被拒绝\n  电脑锁屏了" in await chat.send("")
+
+
+async def test_shot_returns_image(db) -> None:
+    device = await _device(db)
+    link = _Link(online={device.id}, screenshot={device.id})
+    chat = _Chat(db, link)
+    request = PcRequest(ALICE, is_group=False, message_id="same", args="shot")
+    reply = await chat.service.handle(request)
+    assert (reply.image, reply.text) == (b"jpeg-bytes", "")
+    assert "jpeg" not in repr(reply)
+    ((target, message),) = link.shots
+    assert target == device.id
+    assert message.expires_at > time.time()
+    # 同一条消息重复到达不再截
+    assert await chat.service.handle(request) == PcReply("")
+    assert len(link.shots) == 1
+
+
+async def test_shot_is_refused_without_a_request(db) -> None:
+    chat = _Chat(db, _Link())
+    assert await chat.send("shot") == NOT_BOUND
+    device = await _device(db)
+    link = _Link()
+    chat = _Chat(db, link)
+    assert await chat.send("shot", group=True) == PRIVATE_ONLY
+    assert (await chat.send("shot")).startswith("台式机 不在线")
+    assert "没有叫" in await chat.send("shot @别的")
+    assert (await chat.send("shot", BOB)) == NOT_BOUND
+    link.online.add(device.id)
+    assert await chat.send("shot") == "台式机 没有开启截屏 要在电脑客户端里打开"
+    assert link.shots == []
+    assert "截屏" not in await chat.send("")
+    link.screenshot.add(device.id)
+    assert "可以截屏 /pc shot" in await chat.send("")
+    other = await _device(db, "笔记本")
+    link.online.add(other.id)
+    assert "@电脑名" in await chat.send("shot")
+    assert link.shots == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "text"),
+    [
+        (DeviceTimeout(), "台式机 没有回应 截图没拿到 稍后再试"),
+        (ShotBusy(), "台式机 上一张截图还没传完 稍等一下"),
+        (ShotFailed("电脑锁屏了"), "台式机 截图失败 电脑锁屏了"),
+        (ShotFailed(""), "台式机 截图失败"),
+    ],
+)
+async def test_shot_failures(db, failure, text) -> None:
+    device = await _device(db)
+    link = _Link(online={device.id}, screenshot={device.id}, failure=failure)
+    assert await _Chat(db, link).send("shot") == text

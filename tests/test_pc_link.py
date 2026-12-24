@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
 import socket
@@ -19,7 +20,14 @@ from qq_bot.pc import store
 from qq_bot.pc.binding import BindingCodes, Owner, hash_secret
 from qq_bot.pc.cert import ensure_identity
 from qq_bot.pc.config import PcConfig
-from qq_bot.pc.link import DeviceOffline, DeviceTimeout, LinkLimits, PcLink
+from qq_bot.pc.link import (
+    DeviceOffline,
+    DeviceTimeout,
+    LinkLimits,
+    PcLink,
+    ShotBusy,
+    ShotFailed,
+)
 from qq_bot.pc.protocol import (
     Auth,
     Bind,
@@ -30,9 +38,13 @@ from qq_bot.pc.protocol import (
     JobState,
     JobUpdate,
     ProgramInfo,
+    Programs,
     Ready,
     Run,
     RunResult,
+    Shot,
+    ShotData,
+    ShotError,
     Stop,
     Sync,
     Unbound,
@@ -638,3 +650,147 @@ async def test_fifty_clients_and_clean_close(db, tmp_path) -> None:
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", port))
+
+
+# ── 截图 ──────────────────────────────────────────────────
+
+JPEG = b"\xff\xd8\xff" + b"x" * 100
+
+
+def _shot(request_id: str = "r1") -> Shot:
+    return Shot(request_id=request_id, expires_at=1e10)
+
+
+def _chunk(data: bytes, index: int = 0, total: int = 1, rid: str = "r1") -> ShotData:
+    encoded = base64.b64encode(data).decode()
+    return ShotData(request_id=rid, index=index, total=total, data=encoded)
+
+
+async def _shooting(server: _Server, device, ws) -> asyncio.Task[bytes]:
+    """发起截图并等客户端收到请求。"""
+    task = asyncio.create_task(server.link.shot(device.id, _shot()))
+    assert await _recv(ws) == _shot()
+    return task
+
+
+async def test_screenshot_flag_follows_client(db, tmp_path) -> None:
+    device = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, device)
+
+        def enabled() -> bool:
+            view = server.link.session(device.id)
+            return view is not None and view.screenshot
+
+        assert not enabled()
+        await _send(ws, Programs(programs=[], screenshot=True))
+        await _eventually(enabled)
+        await _send(ws, Sync(programs=[], jobs=[]))
+        await _eventually(lambda: not enabled())
+        await ws.close()
+
+
+async def test_chunks_are_assembled_and_not_rate_limited(db, tmp_path) -> None:
+    device = await _device(db)
+    image = JPEG + bytes(range(256)) * 4000
+    parts = [image[i : i + 32768] for i in range(0, len(image), 32768)]
+    assert len(parts) > 3
+    limits = LinkLimits(messages_per_minute=3)
+    async with _serving(db, tmp_path, limits) as server:
+        ws = await _online(server, device)  # auth + sync 用掉 2 条
+        task = await _shooting(server, device, ws)
+        with pytest.raises(ShotBusy):
+            await server.link.shot(device.id, _shot("r2"))
+        for index, part in enumerate(parts):
+            await _send(ws, _chunk(part, index, len(parts)))
+        assert await asyncio.wait_for(task, TIMEOUT) == image
+        # 请求结束后的块计数：第 3 条放过，第 4 条超限
+        await _send(ws, _chunk(JPEG))
+        await _send(ws, _chunk(JPEG))
+        assert await _close_code(ws) == 4429
+
+
+async def test_chunks_for_another_request_are_counted(db, tmp_path) -> None:
+    device = await _device(db)
+    limits = LinkLimits(messages_per_minute=3)
+    async with _serving(db, tmp_path, limits) as server:
+        ws = await _online(server, device)
+        task = await _shooting(server, device, ws)
+        await _send(ws, _chunk(JPEG, rid="other"))
+        await _send(ws, _chunk(JPEG, rid="other"))
+        assert await _close_code(ws) == 4429
+        with pytest.raises(DeviceTimeout):
+            await asyncio.wait_for(task, TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [_chunk(JPEG, index=1, total=2)],
+        [_chunk(JPEG, total=0)],
+        [_chunk(JPEG, total=33)],
+        [_chunk(JPEG, 0, 3), _chunk(JPEG, 1, 2)],
+        [_chunk(JPEG, 0, 3), _chunk(JPEG, 0, 3)],
+        [_chunk(JPEG + b"x" * 32768)],
+        [_chunk(b"")],
+        [ShotData(request_id="r1", index=0, total=1, data="不是 base64")],
+        [_chunk(b"\x89PNG")],
+    ],
+)
+async def test_invalid_screenshot_fails_without_disconnect(
+    db, tmp_path, chunks
+) -> None:
+    device = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, device)
+        task = await _shooting(server, device, ws)
+        for chunk in chunks:
+            await _send(ws, chunk)
+        with pytest.raises(ShotFailed):
+            await asyncio.wait_for(task, TIMEOUT)
+        # 连接还在，可以再来一次
+        task = await _shooting(server, device, ws)
+        await _send(ws, _chunk(JPEG))
+        assert await asyncio.wait_for(task, TIMEOUT) == JPEG
+        await ws.close()
+
+
+async def test_shot_error_reaches_the_waiter(db, tmp_path) -> None:
+    device = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, device)
+        task = await _shooting(server, device, ws)
+        await _send(ws, ShotError(request_id="other", message="不相干"))
+        await _send(ws, ShotError(request_id="r1", message="电脑锁屏了"))
+        with pytest.raises(ShotFailed) as info:
+            await asyncio.wait_for(task, TIMEOUT)
+        assert info.value.message == "电脑锁屏了"
+        await ws.close()
+
+
+@pytest.mark.parametrize("how", ["timeout", "disconnect", "close", "cancel"])
+async def test_waiter_is_released(db, tmp_path, how) -> None:
+    device = await _device(db)
+    limits = LinkLimits(shot_timeout=0.3 if how == "timeout" else TIMEOUT * 4)
+    async with _serving(db, tmp_path, limits) as server:
+        with pytest.raises(DeviceOffline):
+            await server.link.shot(device.id, _shot())
+        ws = await _online(server, device)
+        task = await _shooting(server, device, ws)
+        await _send(ws, _chunk(JPEG, 0, 2))
+        session = server.link._current[device.id]
+        pending = session.shot
+        assert pending is not None
+        await _eventually(lambda: pending._next == 1)
+        if how == "disconnect":
+            await ws.close()
+        elif how == "close":
+            await server.link.close()
+        elif how == "cancel":
+            task.cancel()
+        expected = asyncio.CancelledError if how == "cancel" else DeviceTimeout
+        with pytest.raises(expected):
+            await asyncio.wait_for(task, TIMEOUT)
+        assert session.shot is None
+        assert not pending._buffer
+        await ws.close()

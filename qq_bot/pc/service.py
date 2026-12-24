@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import secrets
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo
 
@@ -23,9 +25,9 @@ from qq_bot.pc.actions import (
     value_hint,
 )
 from qq_bot.pc.binding import encode_bind_string
-from qq_bot.pc.link import DeviceOffline, DeviceTimeout
+from qq_bot.pc.link import DeviceOffline, DeviceTimeout, ShotBusy, ShotFailed
 from qq_bot.pc.notify import TIMED_STATES, format_duration, result_text, utc_now
-from qq_bot.pc.protocol import JobState, Run
+from qq_bot.pc.protocol import JobState, Run, Shot
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,6 +40,8 @@ if TYPE_CHECKING:
 RUN_TTL_SECONDS = 30
 # 一条回复里最多带出的未送达结果
 MAX_CARRIED = 5
+# 记住最近处理过的截图消息，重复到达时不再截一次
+RECENT_SHOTS = 100
 _ZONE = ZoneInfo("Asia/Shanghai")
 _FULLWIDTH_AT = "\uff20"
 
@@ -49,6 +53,7 @@ HELP_TEXT = """电脑操作指令
 /pc bind 绑定电脑
 /pc run <程序> [动作] [参数=值] [@电脑]
 /pc stop [@电脑]
+/pc shot [@电脑] 看当前屏幕 要先在电脑客户端里开启
 /pc unbind <电脑>
 /pc help [程序]"""
 
@@ -76,12 +81,13 @@ class PcReply:
     """指令的回复。``text`` 是正文，为空表示不回复。
 
     ``earlier`` 是顺带告知的未送达结果，``carried`` 是它们的任务号。两者分开，
-    合并发送被平台拒绝时可以只发正文。
+    合并发送被平台拒绝时可以只发正文。``image`` 非空时回复是一张截图。
     """
 
     text: str
     earlier: str = ""
     carried: tuple[str, ...] = ()
+    image: bytes | None = field(default=None, repr=False)
 
     @property
     def full_text(self) -> str:
@@ -94,6 +100,7 @@ class LinkPort(Protocol):
     def session(self, device_id: int) -> SessionView | None: ...
     async def run(self, device_id: int, message: Run) -> RunResult: ...
     async def stop(self, device_id: int, job_id: str) -> None: ...
+    async def shot(self, device_id: int, message: Shot) -> bytes: ...
     async def drop(self, device_id: int, *, unbound: bool) -> None: ...
 
 
@@ -173,6 +180,7 @@ class PcService:
         self._address = public_address
         self._fingerprint = fingerprint
         self._clock = clock
+        self._recent_shots: deque[tuple[str, str]] = deque(maxlen=RECENT_SHOTS)
 
     async def handle(self, request: PcRequest) -> PcReply:
         """处理一条指令。回复发出去之后调 ``confirm``。"""
@@ -183,6 +191,9 @@ class PcService:
             :MAX_CARRIED
         ]
         text = await self._dispatch(request)
+        if isinstance(text, bytes):
+            # 图片带不了文字，未送达的结果留到下一条指令
+            return PcReply("", image=text)
         if not text or not failed:
             return PcReply(text)
         earlier = "\n".join(result_text(job) for job in failed)
@@ -192,7 +203,7 @@ class PcService:
         for job_id in reply.carried:
             await store.set_notify_state(self._pool, job_id, store.NotifyState.SENT)
 
-    async def _dispatch(self, request: PcRequest) -> str:  # noqa: PLR0911
+    async def _dispatch(self, request: PcRequest) -> str | bytes:  # noqa: PLR0911
         parsed = _split(request.args)
         if isinstance(parsed, ActionError):
             return parsed.message
@@ -206,6 +217,8 @@ class PcService:
             return await self._run(request, rest, parsed.device)
         if command == "stop":
             return await self._stop(request.owner, parsed.device)
+        if command == "shot":
+            return await self._shot(request, parsed.device)
         if command == "unbind":
             name = parsed.device or (rest[0] if rest else None)
             return await self._unbind(request.owner, name)
@@ -255,6 +268,8 @@ class PcService:
             if session is not None:
                 usable = _names(session.programs)
                 lines.append(f"  可用程序 {usable}" if usable else "  还没有添加程序")
+                if session.screenshot:
+                    lines.append("  可以截屏 /pc shot")
         return "\n".join(lines)
 
     async def _run(  # noqa: PLR0911
@@ -361,6 +376,37 @@ class PcService:
         except DeviceTimeout:
             return f"{device.name} 没有回应 稍后发 /pc 看结果"
         return f"已让 {device.name} 停止 {job.title}"
+
+    async def _shot(  # noqa: PLR0911
+        self, request: PcRequest, name: str | None
+    ) -> str | bytes:
+        """成功返回图片，否则返回给用户的一句话（重复消息是空串）。"""
+        key = (request.owner.bot_id, request.message_id)
+        if key in self._recent_shots:
+            return ""
+        self._recent_shots.append(key)
+        device = await self._pick(request.owner, name)
+        if isinstance(device, ActionError):
+            return device.message
+        session = self._link.session(device.id)
+        if session is None:
+            return self._offline(device)
+        if not session.screenshot:
+            return f"{device.name} 没有开启截屏 要在电脑客户端里打开"
+        message = Shot(
+            request_id=secrets.token_urlsafe(16),
+            expires_at=time.time() + RUN_TTL_SECONDS,
+        )
+        try:
+            return await self._link.shot(device.id, message)
+        except DeviceOffline:
+            return self._offline(device)
+        except DeviceTimeout:
+            return f"{device.name} 没有回应 截图没拿到 稍后再试"
+        except ShotBusy:
+            return f"{device.name} 上一张截图还没传完 稍等一下"
+        except ShotFailed as error:
+            return f"{device.name} 截图失败 {error.message}".rstrip()
 
     async def _unbind(self, owner: Owner, name: str | None) -> str:
         if name is None:

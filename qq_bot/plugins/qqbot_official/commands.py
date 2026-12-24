@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from nonebot import get_plugin_config
-from nonebot.adapters.qq.exception import ActionFailed
+from nonebot.adapters.qq.exception import ActionFailed, AuditException
 
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat.commands import parse_command
@@ -25,6 +25,7 @@ from qq_bot.services.config import AiChatConfig
 from qq_bot.services.session_store import get_session_model, set_session_model
 
 if TYPE_CHECKING:
+    from qq_bot.pc.service import PcReply
     from qq_bot.platform.ports import ReplyTarget
     from qq_bot.platform.qqbot.reply import QQReply
 
@@ -135,6 +136,9 @@ async def _pc(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
             args=args,
         )
     )
+    if result.image is not None:
+        await _send_screenshot(reply, result)
+        return
     if not result.text:
         return
     try:
@@ -147,6 +151,20 @@ async def _pc(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
         logger.warning("带未送达结果的回复被拒 code=%s，只发正文", error.code)
         await reply.passive(result.text)
     await pc_runtime.confirm(result)
+
+
+async def _send_screenshot(reply: QQReply, result: PcReply) -> None:
+    """发截图。违规时 ``image()`` 自己提示过了；其他失败告诉用户一句。"""
+    if result.image is None:
+        return
+    try:
+        await reply.image(result.image, "screenshot.jpg")
+    except AuditException:
+        return  # 进审核了，算发出
+    except Exception as error:  # noqa: BLE001
+        # 只记类型：异常文字可能带请求内容
+        logger.warning("截图发送失败: %s", type(error).__name__)
+        await reply.passive("截图发送失败 稍后再试")
 
 
 async def _balance(reply: QQReply) -> None:

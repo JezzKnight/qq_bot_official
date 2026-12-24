@@ -43,12 +43,15 @@ from qq_bot.pc.protocol import (
     Ready,
     Run,
     RunResult,
+    ShotData,
+    ShotError,
     Stop,
     Sync,
     Unbound,
     UnknownMessage,
     parse_client_message,
 )
+from qq_bot.pc.shot import PendingShot, ShotRefused
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine
@@ -59,7 +62,7 @@ if TYPE_CHECKING:
     from qq_bot.pc.binding import BindingCodes, BindTicket
     from qq_bot.pc.cert import ServerIdentity
     from qq_bot.pc.config import PcConfig
-    from qq_bot.pc.protocol import ClientMessage, JobReport, ServerMessage
+    from qq_bot.pc.protocol import ClientMessage, JobReport, ServerMessage, Shot
 
 logger = logging.getLogger(__name__)
 # websockets 在 DEBUG 级别会打印每一帧（含令牌），所以单独的 logger 固定到 WARNING
@@ -80,11 +83,24 @@ class DeviceTimeout(Exception):  # noqa: N818
     """消息可能已经发出，但没有等到回应（超时或连接中断）。"""
 
 
+class ShotBusy(Exception):  # noqa: N818
+    """这台设备已经有一个截图请求在等。"""
+
+
+class ShotFailed(Exception):  # noqa: N818
+    """没拿到可用的截图；``message`` 给用户看，可能为空。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__("截图失败")
+        self.message = message
+
+
 @dataclass(frozen=True)
 class LinkLimits:
     auth_timeout: float = 10.0
     run_timeout: float = 10.0
     handle_timeout: float = 10.0
+    shot_timeout: float = 20.0
     close_timeout: float = 5.0
     pending_total: int = 20
     pending_per_ip: int = 5
@@ -98,6 +114,7 @@ class LinkLimits:
 class SessionView:
     programs: tuple[ProgramInfo, ...]
     connected_at: float  # Unix 秒
+    screenshot: bool = False
 
 
 class LinkEvents(Protocol):
@@ -121,6 +138,8 @@ class _Session:
         self.connected_at = time.time()
         self.programs: tuple[ProgramInfo, ...] = ()
         self.synced = False
+        self.screenshot = False
+        self.shot: PendingShot | None = None
         # None 表示连接没了，不会再有回应
         self.waiters: dict[str, asyncio.Future[RunResult | None]] = {}
 
@@ -130,6 +149,9 @@ class _Session:
             if not waiter.done():
                 waiter.set_result(None)
         self.waiters.clear()
+        if self.shot is not None:
+            self.shot.finish(None)
+            self.shot = None
 
 
 class _RateLimit:
@@ -317,7 +339,7 @@ class PcLink:
         session = self._online(device_id)
         if session is None:
             return None
-        return SessionView(session.programs, session.connected_at)
+        return SessionView(session.programs, session.connected_at, session.screenshot)
 
     async def run(self, device_id: int, message: Run) -> RunResult:
         """下发并等客户端应答。拒绝时任务已在库里标为 ``rejected``。"""
@@ -342,6 +364,34 @@ class PcLink:
         if result is None:
             raise DeviceTimeout
         return result
+
+    async def shot(self, device_id: int, message: Shot) -> bytes:
+        """要一张截图，返回 JPEG。图片只在内存里。"""
+        session = self._online(device_id)
+        if session is None:
+            raise DeviceOffline
+        if session.shot is not None:
+            raise ShotBusy
+        pending = session.shot = PendingShot(message.request_id)
+
+        async def exchange() -> bytes | ShotRefused | None:
+            await _send(session.ws, message)
+            return await pending.waiter
+
+        try:
+            outcome = await asyncio.wait_for(exchange(), self._limits.shot_timeout)
+        except (asyncio.TimeoutError, ConnectionClosed):
+            raise DeviceTimeout from None
+        finally:
+            # 超时和调用方被取消时也要释放缓冲
+            pending.finish(None)
+            if session.shot is pending:
+                session.shot = None
+        if outcome is None:
+            raise DeviceTimeout
+        if isinstance(outcome, ShotRefused):
+            raise ShotFailed(outcome.message)
+        return outcome
 
     async def stop(self, device_id: int, job_id: str) -> None:
         session = self._online(device_id)
@@ -569,11 +619,19 @@ class PcLink:
                 # 现在返回会以 1000 关闭，可能抢在替换方或 drop 给的关闭码之前
                 await session.ws.wait_closed()
                 return
+            message = _parse(raw)
+            # 正在等的截图块不占消息配额；其余的块照常计数后丢弃
+            if (
+                isinstance(message, ShotData)
+                and session.shot is not None
+                and session.shot.take(message)
+            ):
+                continue
             if not rate.allow(session.ws.loop.time()):
                 await session.ws.close(CloseCode.TOO_MANY)
                 return
             await asyncio.wait_for(
-                self._dispatch(session, _parse(raw)), self._limits.handle_timeout
+                self._dispatch(session, message), self._limits.handle_timeout
             )
 
     async def _dispatch(
@@ -583,10 +641,15 @@ class PcLink:
             await self._sync(session, message)
         elif isinstance(message, Programs):
             session.programs = tuple(message.programs)
+            session.screenshot = message.screenshot
         elif isinstance(message, JobUpdate):
             await self._report(session, message.job)
         elif isinstance(message, RunResult):
             await self._run_result(session, message)
+        elif isinstance(message, ShotError):
+            pending = session.shot
+            if pending is not None and pending.request_id == message.request_id:
+                pending.finish(ShotRefused(message.message))
         elif isinstance(message, Event):
             logger.info("设备 %d 发来事件，当前版本丢弃", session.device_id)
         elif isinstance(message, Auth | Bind):
@@ -595,6 +658,7 @@ class PcLink:
 
     async def _sync(self, session: _Session, message: Sync) -> None:
         session.programs = tuple(message.programs)
+        session.screenshot = message.screenshot
         for report in message.jobs:
             if not self._is_current(session):
                 return

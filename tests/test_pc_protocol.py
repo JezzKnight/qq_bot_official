@@ -56,7 +56,9 @@ CLIENT_MESSAGES = [
     p.Bind(protocol=1, code="c", name="台式机", client_version="0.1"),
     p.Auth(protocol=1, device_id=7, token="t", client_version="0.1"),
     p.Sync(programs=[PROGRAM], jobs=[REPORT]),
-    p.Programs(programs=[PROGRAM]),
+    p.Programs(programs=[PROGRAM], screenshot=True),
+    p.ShotData(request_id="r", index=0, total=1, data="eA=="),
+    p.ShotError(request_id="r", message="电脑锁屏了"),
     p.RunResult(job_id="j1", accepted=False, code="busy", message="忙"),
     p.JobUpdate(job=REPORT),
     p.Event(event_id="e1", program="备份", title="备份工具", text="x", at=1.0),
@@ -72,6 +74,7 @@ SERVER_MESSAGES = [
         expires_at=1030.0,
     ),
     p.Stop(job_id="j1"),
+    p.Shot(request_id="r", expires_at=1030.0),
     p.JobAck(job_id="j1", seq=2),
     p.Unbound(),
     p.ErrorMessage(code="bad", message="不行"),
@@ -95,6 +98,16 @@ def test_extra_fields_are_ignored() -> None:
     data["future"] = 1
     data["job"]["future"] = {"a": 1}
     assert p.parse_client_message(json.dumps(data)) == p.JobUpdate(job=REPORT)
+
+
+def test_screenshot_defaults_to_unsupported() -> None:
+    message = p.parse_client_message('{"type": "programs", "programs": []}')
+    assert message == p.Programs(programs=[], screenshot=False)
+
+
+def test_shot_data_is_not_in_repr() -> None:
+    chunk = p.ShotData(request_id="r", index=0, total=1, data="c2NyZWVu")
+    assert "c2NyZWVu" not in repr(chunk)
 
 
 def test_unknown_type_is_returned_not_raised() -> None:

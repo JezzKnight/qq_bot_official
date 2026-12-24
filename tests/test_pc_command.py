@@ -101,3 +101,24 @@ async def test_unsent_reply_is_not_confirmed(
         await commands._pc(None, reply, "", "b9")
     assert reply.passive.await_count == 1
     runtime.confirm.assert_not_awaited()
+
+
+SHOT = PcReply("", image=b"jpeg")
+
+
+@pytest.mark.parametrize("sent", [True, False])
+async def test_screenshot_is_sent_as_image(commands, monkeypatch, sent) -> None:
+    _setup(commands, monkeypatch, SHOT)
+    # False 表示内容违规，image() 自己提示过了
+    reply = SimpleNamespace(passive=AsyncMock(), image=AsyncMock(return_value=sent))
+    await commands._pc(None, reply, "shot", "b9")
+    reply.image.assert_awaited_once_with(b"jpeg", "screenshot.jpg")
+    reply.passive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", [_rejected(), NetworkError("x"), TimeoutError()])
+async def test_failed_screenshot_is_told(commands, monkeypatch, failure) -> None:
+    _setup(commands, monkeypatch, SHOT)
+    reply = SimpleNamespace(passive=AsyncMock(), image=AsyncMock(side_effect=failure))
+    await commands._pc(None, reply, "shot", "b9")
+    reply.passive.assert_awaited_once_with("截图发送失败 稍后再试")

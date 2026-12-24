@@ -42,6 +42,10 @@ TITLE_LIMIT = 64
 NOTE_LIMIT = 200
 CHOICE_VALUE_LIMIT = 64
 MAX_JOB_ID_LENGTH = 64
+# 截图整图是 JPEG，分块传
+MAX_SHOT_BYTES = 1024 * 1024
+MAX_SHOT_CHUNKS = 32
+MAX_SHOT_CHUNK_BYTES = 32 * 1024
 PARAM_TYPES = ("int", "bool", "choice")
 
 _MAX_DEVICE_ID = 2**63 - 1
@@ -241,11 +245,14 @@ class Sync(_Model):
     type: Literal["sync"] = "sync"
     programs: ProgramList
     jobs: list[JobReport]
+    # 本机是否开启了截屏；旧客户端没有这个字段即不支持
+    screenshot: bool = False
 
 
 class Programs(_Model):
     type: Literal["programs"] = "programs"
     programs: ProgramList
+    screenshot: bool = False
 
 
 class RunResult(_Model):
@@ -270,7 +277,28 @@ class Event(_Model):
     at: Timestamp
 
 
-ClientMessage = Bind | Auth | Sync | Programs | RunResult | JobUpdate | Event
+class ShotData(_Model):
+    """截图的一块：按 ``index`` 从 0 依次发，``data`` 是 base64。"""
+
+    type: Literal["shot_data"] = "shot_data"
+    request_id: str
+    index: int
+    total: int
+    # 不进 repr：屏幕内容不能出现在日志里
+    data: str = Field(repr=False)
+
+
+class ShotError(_Model):
+    """没有截到图；``message`` 给用户看。"""
+
+    type: Literal["shot_error"] = "shot_error"
+    request_id: str
+    message: Annotated[str, AfterValidator(_clip_note)]
+
+
+ClientMessage = (
+    Bind | Auth | Sync | Programs | RunResult | JobUpdate | Event | ShotData | ShotError
+)
 
 
 # ── 服务端 → 客户端 ────────────────────────────────────────
@@ -304,6 +332,12 @@ class Stop(_Model):
     job_id: str
 
 
+class Shot(_Model):
+    type: Literal["shot"] = "shot"
+    request_id: str
+    expires_at: Timestamp
+
+
 class JobAck(_Model):
     type: Literal["job_ack"] = "job_ack"
     job_id: str
@@ -320,7 +354,7 @@ class ErrorMessage(_Model):
     message: str
 
 
-ServerMessage = Bound | Ready | Run | Stop | JobAck | Unbound | ErrorMessage
+ServerMessage = Bound | Ready | Run | Stop | Shot | JobAck | Unbound | ErrorMessage
 
 
 class UnknownMessage(_Model):
@@ -337,12 +371,15 @@ _CLIENT_TYPES: dict[str, type[ClientMessage]] = {
     "run_result": RunResult,
     "job_update": JobUpdate,
     "event": Event,
+    "shot_data": ShotData,
+    "shot_error": ShotError,
 }
 _SERVER_TYPES: dict[str, type[ServerMessage]] = {
     "bound": Bound,
     "ready": Ready,
     "run": Run,
     "stop": Stop,
+    "shot": Shot,
     "job_ack": JobAck,
     "unbound": Unbound,
     "error": ErrorMessage,
