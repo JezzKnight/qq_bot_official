@@ -11,6 +11,7 @@ QQ 开放平台（官方 API）专用的 AI 群聊/私聊机器人。基于 None
 - 视频理解：用户发送视频/转发视频链接，yt-dlp 获取、ffmpeg scdet 抽关键帧、B 站 CC 字幕辅助，视觉模型总结；默认后台处理，先回“稍等”，不阻塞当前对话；分析成功的笔记写入 PostgreSQL `video_notes`，同一视频下次直接复用
 - 指令：`/help`、`/reset`、`/reset all`（管理员）、`/usage`、`/balance`、`/model`、`/whoami`、`/reboot`（管理员）；`/reset group` 已下线，不再支持单独清理群摘要
 - 群主开启"接收全量消息"后，可记录普通群消息用于群上下文
+- `/pc`（仅私聊，默认关闭，**尚未在真实环境验证**）：让自己绑定的 Windows 电脑运行登记过的程序，见下面“远程操作电脑”
 
 ## 快速开始
 
@@ -69,8 +70,89 @@ prompts/chat/           # chain.yaml + 各模块
 - 成员接口只返回 openid，无昵称；成员清单可能不完整
 - 发送端不支持真正的 @ 某人
 - 被动回复每条消息有次数上限（当前按 4 段控制）
-- 定时提醒/主动消息未实现（相关工具与调度代码已移除）
+- 对话里没有定时提醒和主动消息（相关工具与调度代码已移除）；只有 `/pc` 的结果回报和绑定提示会用主动消息
 - 视频工具：单次最多 30 分钟 / 512MB、默认 12 帧；无 ASR，B 站 AI 字幕需要 Cookie；抖音未重点验证
+
+## 远程操作电脑（/pc）
+
+私聊机器人发指令，操作**自己绑定**的电脑：启动登记过的程序、看进度、停止、结束后收到结果。电脑上装客户端 `pc_agent`（独立仓库），由它主动连到服务器，电脑不需要公网地址。多个用户互不可见，每人最多绑 5 台。设计见 `docs/superpowers/specs/2026-12-24-pc-remote-design.md`。
+
+> 当前状态：代码和测试都已写好，但 `/pc` 的测试一条都没有运行过，也没有做过真机联调；只通过了静态检查。下面的步骤按代码整理，请边做边核对。
+
+```
+/pc                                    看电脑和任务状态
+/pc bind                               取绑定串
+/pc run <程序> [动作] [参数=值] [@电脑]
+/pc stop [@电脑]
+/pc unbind <电脑>
+/pc help [程序]
+```
+
+### 服务端部署（Docker Compose）
+
+1. 在服务器的 `.env` 里加上（全部变量见 `.env.example`）：
+
+   ```
+   PC_ENABLED=true
+   PC_PUBLIC_ADDRESS=<服务器公网 IP>:8765
+   ```
+
+2. 服务器上自己的 `docker-compose.yaml` 不入库，也不会随 `git pull` 更新，要手动给 `qqbot` 服务加端口映射。接入 `1panel-network` 这类桥接网络时必须发布端口（改用 host 网络则不需要）：
+
+   ```yaml
+       ports:
+         - "8765:8765"
+   ```
+
+3. 云厂商安全组和 1Panel 防火墙放行 TCP 8765。Docker 发布的端口通常会绕过 ufw，以安全组为准。
+4. 确认 `./data` 挂载到 `/app/data`，且容器用户（`QQBOT_UID` / `QQBOT_GID`）可写，然后重建启动：
+
+   ```bash
+   docker compose up -d --build
+   docker compose logs qqbot | grep 电脑
+   ```
+
+   应看到“电脑连接服务已启动 端口 8765 指纹 …”。启动失败只影响 `/pc`，原因在日志里。数据库表在首次连库时自动建好。
+5. 在另一台机器上确认端口和证书（输出去掉冒号、转小写后应等于日志里的指纹）：
+
+   ```bash
+   openssl s_client -connect <公网 IP>:8765 -tls1_3 </dev/null 2>/dev/null \
+     | openssl x509 -noout -fingerprint -sha256
+   ```
+
+6. 备份 `data/pc/`（`cert.pem` 和 `key.pem`，私钥要妥善保管）。客户端只认这张证书的指纹，丢失或更换后所有电脑都要重新绑定。只丢私钥时服务拒绝启动，从备份恢复即可。
+
+不用 Docker（systemd 部署）时只需第 1、3、5、6 步，重启服务生效。
+
+### 确认服务器看到的客户端来源 IP
+
+未完成鉴权的连接按来源 IP 限 5 个（总共 20 个）。如果 Docker 把所有来源都显示成网关地址，这个限制就变成全体共用 5 个。至少连上一台电脑后，在宿主机上看 `Peer Address` 一列：
+
+```bash
+sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' qqbot)" -n ss -tn 'sport = :8765'
+```
+
+- 是电脑所在网络的公网 IP：不用处理。
+- 是 `172.x` 之类的网关地址：只在很多电脑同时重连时（比如机器人刚重启）有影响，超出的连接被直接断开，客户端退避后重连。电脑多到经常撞上限时，要改 `qq_bot/pc/link.py` 里 `LinkLimits.pending_per_ip` 并重新构建（没有对应的环境变量）。
+
+### 电脑端
+
+1. 在 Windows 上按 `pc_agent` 仓库的 README 运行 `scripts\build.ps1`，解压到 `C:\Program Files\pc_agent`。
+2. 私聊机器人发 `/pc bind`，把绑定串粘贴到客户端。绑定串里带服务器地址，改了 `PC_PUBLIC_ADDRESS` 要重新绑定。
+3. 在客户端里添加程序、设置它的位置、勾选允许远程执行的动作。AALC 还要按客户端 README 改它自己的几项设置。
+4. 电脑不要自动睡眠、不要自动锁屏。
+
+### 先实测主动消息
+
+任务结束距发指令不到 55 分钟时回复原消息；超过后只能发主动消息，QQ 平台是否放行**没有实测过**。送不出去的结果会在下次发任意 `/pc` 指令时补上。可以先用脚本试一次（openid 是机器人日志里 `C2C_MESSAGE_CREATE` 那一行 `from` 后面的一串）：
+
+```bash
+docker compose exec -T qqbot python - <openid> < scripts/probe_c2c_message.py
+```
+
+### 端到端测试
+
+在 `pc_agent` 仓库的 `tests/test_e2e.py`，用环境变量指向本仓库，运行方法写在文件开头。
 
 ## Docker 部署与 @ 回放采样
 
