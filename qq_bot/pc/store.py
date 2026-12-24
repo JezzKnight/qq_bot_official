@@ -239,6 +239,17 @@ async def create_job(pool: asyncpg.Pool, job: NewJob) -> bool:
     return result == "INSERT 0 1"
 
 
+async def get_job(pool: asyncpg.Pool, job_id: str) -> Job | None:
+    row = await pool.fetchrow(
+        f"""
+        {_JOB_SELECT} FROM pc_jobs j JOIN pc_devices d ON d.id = j.device_id
+         WHERE j.id=$1
+        """,
+        job_id,
+    )
+    return None if row is None else _job(row)
+
+
 async def apply_report(
     pool: asyncpg.Pool, device_id: int, report: JobReport
 ) -> Job | None:

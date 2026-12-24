@@ -33,6 +33,7 @@ from qq_bot.chat.autotrigger import maybe_autotrigger
 from qq_bot.chat.conversation_config import get_conversation_config
 from qq_bot.chat.turn import run_turn
 from qq_bot.memory.memory_config import get_memory_config
+from qq_bot.pc.runtime import pc_runtime
 from qq_bot.platform.ports import Incoming
 from qq_bot.platform.qqbot.incoming import (
     from_event as qq_from_event,
@@ -128,6 +129,24 @@ async def _shutdown_media_on_shutdown() -> None:
         logger.info("QQ 模式媒体采集 worker 已关闭")
     except Exception:
         logger.exception("QQ 模式媒体采集 worker 关闭失败")
+
+
+@driver.on_startup
+async def _start_pc_on_startup() -> None:
+    await pc_runtime.start()
+
+
+@driver.on_shutdown
+async def _close_pc_on_shutdown() -> None:
+    try:
+        await pc_runtime.close()
+    except Exception:
+        logger.exception("电脑连接服务关闭失败")
+
+
+@driver.on_bot_connect
+async def _flush_pc_on_connect(bot: Bot) -> None:
+    pc_runtime.bot_connected(bot.self_id)
 
 
 _FULL_GROUP = os.getenv("QQ_GROUP_FULL_MESSAGES", "false").strip().lower() in {
@@ -457,7 +476,7 @@ async def handle_cmd(bot: Bot, event: QQMessageEvent, state: T_State) -> None:
         await _record_early_direct_image(bot, event, incoming)
     # 不在这里拦截 None：/reboot 不依赖记忆库，仍然可用
     with recording_replies(state.get(_SAMPLE_STATE_KEY)):
-        await handle_command(event, reply, repo)
+        await handle_command(event, reply, repo, bot_id=bot.self_id)
 
 
 @model_button_matcher.handle()

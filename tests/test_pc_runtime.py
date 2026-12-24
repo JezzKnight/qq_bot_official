@@ -1,0 +1,158 @@
+"""组装与启停；最后一例走真实 TLS 连接。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import ssl
+
+import pytest
+from websockets.asyncio.client import connect
+
+from qq_bot.pc import store
+from qq_bot.pc.binding import Owner, hash_secret
+from qq_bot.pc.config import PcConfig, load_pc_config
+from qq_bot.pc.protocol import (
+    Attachment,
+    Auth,
+    Event,
+    JobAck,
+    JobReport,
+    JobState,
+    JobUpdate,
+    Sync,
+    parse_server_message,
+)
+from qq_bot.pc.runtime import DISABLED, NOT_STARTED, PcRuntime
+from qq_bot.pc.service import PRIVATE_ONLY, PcRequest
+
+ALICE = Owner("bot1", "alice-openid")
+TIMEOUT = 5
+
+
+def _request(args: str = "", *, group: bool = False) -> PcRequest:
+    return PcRequest(ALICE, group, "m1", args)
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _config(tmp_path, port: int) -> PcConfig:
+    return PcConfig(
+        enabled=True,
+        public_address=f"127.0.0.1:{port}",
+        listen_host="127.0.0.1",
+        listen_port=port,
+        data_dir=tmp_path,
+    )
+
+
+async def _no_pool():
+    pytest.fail("关闭时不应该连数据库")
+
+
+async def test_disabled_does_not_listen(tmp_path) -> None:
+    port = _free_port()
+    env = {
+        "PC_ENABLED": "false",
+        "PC_LISTEN_HOST": "127.0.0.1",
+        "PC_LISTEN_PORT": str(port),
+        "PC_DATA_DIR": str(tmp_path),
+    }
+    runtime = PcRuntime(load_config=lambda: load_pc_config(env), get_pool=_no_pool)
+    await runtime.start()
+    with pytest.raises(OSError):
+        await asyncio.open_connection("127.0.0.1", port)
+    assert (await runtime.handle(_request())).text == DISABLED
+    assert (await runtime.handle(_request(group=True))).text == PRIVATE_ONLY
+    runtime.bot_connected("bot1")
+    await runtime.close()
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_port_in_use_is_reported_not_raised(db, tmp_path) -> None:
+    async def pool():
+        return db
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        config = _config(tmp_path, sock.getsockname()[1])
+        runtime = PcRuntime(load_config=lambda: config, get_pool=pool)
+        await runtime.start()
+    assert (await runtime.handle(_request())).text == NOT_STARTED
+    await runtime.close()
+
+
+class _Bot:
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):  # noqa: ARG002
+        self.texts.append(message.data["text"])
+
+
+async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> None:
+    async def pool():
+        return db
+
+    bot = _Bot()
+    port = _free_port()
+    runtime = PcRuntime(
+        load_config=lambda: _config(tmp_path, port),
+        get_pool=pool,
+        get_bot=lambda _bot_id: bot,
+    )
+    device = await store.bind_device(db, ALICE, "台式机", hash_secret("token"))
+    await store.create_job(
+        db,
+        store.NewJob("j1", device.id, "demo", "示例任务", "start", {}, "origin"),
+    )
+    await runtime.start()
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        async with connect(
+            f"wss://127.0.0.1:{port}/pc/link",
+            ssl=context,
+            compression=None,
+            proxy=None,
+        ) as ws:
+            auth = Auth(
+                protocol=1, device_id=device.id, token="token", client_version="t"
+            )
+            await ws.send(auth.model_dump_json())
+            await asyncio.wait_for(ws.recv(), TIMEOUT)
+            await ws.send(Sync(programs=[], jobs=[]).model_dump_json())
+            event = Event(event_id="e", program="demo", title="t", text="x", at=0)
+            await ws.send(json.dumps(event.model_dump()))
+            report = JobReport(
+                job_id="j1",
+                program="demo",
+                action="start",
+                state=JobState.SUCCEEDED,
+                seq=1,
+                started_at=0.0,
+                attachments=[
+                    Attachment(id="a", name="n", mime="m", size=1, sha256="s")
+                ],
+            )
+            await ws.send(JobUpdate(job=report).model_dump_json())
+            ack = parse_server_message(await asyncio.wait_for(ws.recv(), TIMEOUT))
+            assert isinstance(ack, JobAck)
+            for _ in range(500):
+                if bot.texts:
+                    break
+                await asyncio.sleep(0.01)
+    finally:
+        await asyncio.wait_for(runtime.close(), 30)
+    assert len(bot.texts) == 1
+    assert bot.texts[0].startswith("台式机 示例任务 跑完了")
+    job = await store.get_job(db, "j1")
+    assert job is not None
+    assert job.state is JobState.SUCCEEDED

@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -15,12 +15,16 @@ from nonebot import get_plugin_config
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat.commands import parse_command
 from qq_bot.chat.usage import format_usage, memory_stats_line
+from qq_bot.pc.binding import Owner
+from qq_bot.pc.runtime import pc_runtime
+from qq_bot.pc.service import PcRequest
 from qq_bot.platform.qqbot.incoming import from_event as qq_from_event
 from qq_bot.services.client_factory import default_model_name
 from qq_bot.services.config import AiChatConfig
 from qq_bot.services.session_store import get_session_model, set_session_model
 
 if TYPE_CHECKING:
+    from qq_bot.platform.ports import ReplyTarget
     from qq_bot.platform.qqbot.reply import QQReply
 
 logger = logging.getLogger(__name__)
@@ -33,6 +37,7 @@ HELP_TEXT = """能用这些指令
 /balance 查看 DeepSeek 余额
 /model [模型名] 查看或切换模型
 /whoami 查看机器人记录的你的信息
+/pc 操作自己绑定的电脑（仅私聊）
 /reboot 重启机器人（仅管理员）"""
 
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
@@ -41,7 +46,9 @@ BALANCE_TIMEOUT = 10.0
 _RETIRED_GROUP_RESET_MODES = frozenset({"group", "群", "群摘要"})
 
 
-async def handle_command(event: Any, reply: QQReply, repo: Any) -> None:
+async def handle_command(
+    event: Any, reply: QQReply, repo: Any, *, bot_id: str = ""
+) -> None:
     """解析并执行指令；未知指令给友好提示。"""
     try:
         text = event.get_message().extract_plain_text()
@@ -63,6 +70,8 @@ async def handle_command(event: Any, reply: QQReply, repo: Any) -> None:
         await _whoami(event, reply, repo)
     elif name in ("reboot", "重启", "重启服务"):
         await _reboot(event, reply)
+    elif name == "pc":
+        await _pc(event, reply, args, bot_id)
     else:
         await reply.passive(f"没有 /{name} 这个指令 发 /help 看看")
 
@@ -112,6 +121,23 @@ async def _reset(event: Any, reply: QQReply, repo: Any, args: str = "") -> None:
     )
     deleted = await repo.clear_thread(thread_id)
     await reply.passive(f"已清除你的对话记忆（{deleted} 条） 其他人不受影响")
+
+
+async def _pc(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
+    """电脑操作指令；逻辑在 ``qq_bot.pc.service``。"""
+    incoming = qq_from_event(event, reply=cast("ReplyTarget", reply))
+    result = await pc_runtime.handle(
+        PcRequest(
+            owner=Owner(bot_id, incoming.user_key),
+            is_group=incoming.group_key is not None,
+            message_id=incoming.message_id,
+            args=args,
+        )
+    )
+    if not result.text:
+        return
+    await reply.passive(result.text)
+    await pc_runtime.confirm(result)
 
 
 async def _balance(reply: QQReply) -> None:
