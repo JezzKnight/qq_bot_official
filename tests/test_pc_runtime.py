@@ -84,7 +84,9 @@ async def test_port_in_use_is_reported_not_raised(db, tmp_path) -> None:
         config = _config(tmp_path, sock.getsockname()[1])
         runtime = PcRuntime(load_config=lambda: config, get_pool=pool)
         await runtime.start()
-    assert (await runtime.handle(_request())).text == NOT_STARTED
+        assert (await runtime.handle(_request())).text == NOT_STARTED
+    # 端口释放后，下一条指令重试启动成功
+    assert (await runtime.handle(_request())).text != NOT_STARTED
     await runtime.close()
 
 
