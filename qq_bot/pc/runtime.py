@@ -75,13 +75,31 @@ class PcRuntime:
         self._service: PcService | None = None
         self._notifier: Notifier | None = None
         self._tasks: set[asyncio.Task[None]] = set()
+        self._lock = asyncio.Lock()
+        self._retry = False  # 配置已开启但服务没起来
+        self._closing = False
 
     async def start(self) -> None:
+        self._closing = False
+        async with self._lock:
+            await self._start_locked()
+
+    async def _retry_start(self) -> None:
+        """上次启动没成功（如数据库还没就绪）时再试一次。"""
+        if not self._retry:
+            return
+        async with self._lock:
+            if self._retry and not self._closing:
+                await self._start_locked()
+
+    async def _start_locked(self) -> None:
         if self._service is not None:
             return
+        self._retry = True
         try:
             config = self._load_config()
             if not config.enabled:
+                self._retry = False
                 self._unavailable = DISABLED
                 return
             self._unavailable = NOT_STARTED
@@ -93,10 +111,16 @@ class PcRuntime:
             codes = BindingCodes()
             notifier = Notifier(pool, self._get_bot)
             link = PcLink(config, identity, pool, codes, _Events(notifier))
-            await link.start()
+            try:
+                await link.start()
+            except BaseException:
+                # 被取消时也不能留下监听中的端口
+                await link.close()
+                raise
         except Exception:
             logger.exception("电脑连接服务启动失败")
             return
+        self._retry = False
         self.link = link
         self._notifier = notifier
         self._service = PcService(
@@ -108,18 +132,24 @@ class PcRuntime:
         )
 
     async def close(self) -> None:
-        link, self.link = self.link, None
-        self._service = None
-        self._notifier = None
-        self._unavailable = NOT_STARTED
+        self._closing = True
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if link is not None:
-            await link.close()
+        # 等进行中的启动结束，再关它留下的服务
+        async with self._lock:
+            link, self.link = self.link, None
+            self._service = None
+            self._notifier = None
+            self._retry = False
+            self._unavailable = NOT_STARTED
+            if link is not None:
+                await link.close()
 
     async def handle(self, request: PcRequest) -> PcReply:
+        if not request.is_group:
+            await self._retry_start()
         if self._service is None:
             return PcReply(PRIVATE_ONLY if request.is_group else self._unavailable)
         return await self._service.handle(request)
@@ -130,14 +160,17 @@ class PcRuntime:
 
     def bot_connected(self, bot_id: str) -> None:
         """补投该机器人的待发结果；在后台执行，不阻塞连接钩子。"""
-        notifier = self._notifier
-        if notifier is None:
+        if self._notifier is None and not self._retry:
             return
-        task = asyncio.create_task(self._flush(notifier, bot_id))
+        task = asyncio.create_task(self._flush(bot_id))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _flush(self, notifier: Notifier, bot_id: str) -> None:
+    async def _flush(self, bot_id: str) -> None:
+        await self._retry_start()
+        notifier = self._notifier
+        if notifier is None:
+            return
         try:
             await notifier.flush(bot_id)
         except Exception as error:  # noqa: BLE001

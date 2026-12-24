@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,8 +19,15 @@ DEFAULT_LISTEN_HOST = "0.0.0.0"
 DEFAULT_LISTEN_PORT = 8765
 DEFAULT_DATA_DIR = "data/pc"
 _MAX_PORT = 65535
+# 主机:端口；IPv6 主机要带方括号。客户端直接拼成 wss://<地址>/pc/link
+_ADDRESS = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[^\s:/\\?#@\[\]]+):([0-9]{1,5})")
 
 logger = logging.getLogger(__name__)
+
+
+def _valid_address(address: str) -> bool:
+    match = _ADDRESS.fullmatch(address)
+    return match is not None and 0 < int(match[1]) <= _MAX_PORT
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,9 @@ def load_pc_config(env: Mapping[str, str] | None = None) -> PcConfig:
         enabled, port = False, DEFAULT_LISTEN_PORT
     if enabled and not address:
         logger.error("PC_ENABLED 已开启但 PC_PUBLIC_ADDRESS 为空，按关闭处理")
+        enabled = False
+    elif enabled and not _valid_address(address):
+        logger.error("PC_PUBLIC_ADDRESS 应为 主机:端口，电脑连接功能按关闭处理")
         enabled = False
     data_dir = Path(read("PC_DATA_DIR", DEFAULT_DATA_DIR))
     return PcConfig(

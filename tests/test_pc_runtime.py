@@ -88,6 +88,63 @@ async def test_port_in_use_is_reported_not_raised(db, tmp_path) -> None:
     await runtime.close()
 
 
+@pytest.mark.parametrize(
+    ("address", "enabled"),
+    [
+        ("203.0.113.5:8765", True),
+        ("bot.example.com:443", True),
+        ("[2001:db8::1]:8765", True),
+        ("203.0.113.5", False),
+        ("203.0.113.5:", False),
+        ("203.0.113.5:0", False),
+        ("203.0.113.5:65536", False),
+        ("203.0.113.5:abc", False),
+        (":8765", False),
+        ("2001:db8::1:8765", False),
+        ("wss://203.0.113.5:8765", False),
+        ("203.0.113.5:8765/pc", False),
+    ],
+)
+def test_public_address_needs_host_and_port(address, enabled) -> None:
+    config = load_pc_config({"PC_ENABLED": "true", "PC_PUBLIC_ADDRESS": address})
+    assert config.enabled is enabled
+
+
+@pytest.mark.parametrize("trigger", ["command", "bot_connected"])
+async def test_start_is_retried_once_database_is_ready(db, tmp_path, trigger) -> None:
+    ready = False
+    calls = 0
+
+    async def pool():
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        return db if ready else None
+
+    port = _free_port()
+    runtime = PcRuntime(load_config=lambda: _config(tmp_path, port), get_pool=pool)
+    await runtime.start()
+    try:
+        assert (await runtime.handle(_request())).text == NOT_STARTED
+        assert runtime.link is None
+        ready, calls = True, 0
+        if trigger == "command":
+            await asyncio.gather(runtime.handle(_request()), runtime.handle(_request()))
+        else:
+            runtime.bot_connected("bot1")
+            for _ in range(500):
+                if runtime.link is not None:
+                    break
+                await asyncio.sleep(0.01)
+        assert runtime.link is not None
+        assert calls == 1  # 并发触发只启动一次
+    finally:
+        await asyncio.wait_for(runtime.close(), 30)
+    await runtime.handle(_request())
+    assert runtime.link is None  # 关闭后不再重试
+    assert calls == 1
+
+
 class _Bot:
     def __init__(self) -> None:
         self.texts: list[str] = []
