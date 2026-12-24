@@ -161,6 +161,10 @@ async def _send_screenshot(reply: QQReply, result: PcReply) -> None:
         await reply.image(result.image, "screenshot.jpg")
     except AuditException:
         return  # 进审核了，算发出
+    except asyncio.TimeoutError:
+        # 超时不等于没发出：图可能已经送达，只能告诉用户
+        logger.warning("截图发送超时")
+        await reply.passive("发送超时 可能已发出")
     except Exception as error:  # noqa: BLE001
         # 只记类型：异常文字可能带请求内容
         logger.warning("截图发送失败: %s", type(error).__name__)

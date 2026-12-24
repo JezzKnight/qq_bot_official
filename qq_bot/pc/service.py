@@ -25,7 +25,13 @@ from qq_bot.pc.actions import (
     value_hint,
 )
 from qq_bot.pc.binding import encode_bind_string
-from qq_bot.pc.link import DeviceOffline, DeviceTimeout, ShotBusy, ShotFailed
+from qq_bot.pc.link import (
+    SHOT_TIMEOUT_SECONDS,
+    DeviceOffline,
+    DeviceTimeout,
+    ShotBusy,
+    ShotFailed,
+)
 from qq_bot.pc.notify import TIMED_STATES, format_duration, result_text, utc_now
 from qq_bot.pc.protocol import JobState, Run, Shot
 
@@ -395,7 +401,7 @@ class PcService:
             return f"{device.name} 没有开启截屏 要在电脑客户端里打开"
         message = Shot(
             request_id=secrets.token_urlsafe(16),
-            expires_at=time.time() + RUN_TTL_SECONDS,
+            expires_at=time.time() + SHOT_TIMEOUT_SECONDS,
         )
         try:
             return await self._link.shot(device.id, message)

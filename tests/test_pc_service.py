@@ -10,6 +10,7 @@ import pytest
 from qq_bot.pc import store
 from qq_bot.pc.binding import BindingCodes, Owner, hash_secret
 from qq_bot.pc.link import (
+    SHOT_TIMEOUT_SECONDS,
     DeviceOffline,
     DeviceTimeout,
     SessionView,
@@ -407,6 +408,16 @@ async def test_shot_returns_image(db) -> None:
     # 同一条消息重复到达不再截
     assert await chat.service.handle(request) == PcReply("")
     assert len(link.shots) == 1
+
+
+async def test_shot_expires_with_the_shot_timeout(db) -> None:
+    # 服务端 shot_timeout 之后就放弃，截图请求的有效期不能比它长
+    device = await _device(db)
+    link = _Link(online={device.id}, screenshot={device.id})
+    await _Chat(db, link).send("shot")
+    ((_, message),) = link.shots
+    remaining = message.expires_at - time.time()
+    assert SHOT_TIMEOUT_SECONDS - 5 < remaining <= SHOT_TIMEOUT_SECONDS
 
 
 async def test_shot_is_refused_without_a_request(db) -> None:

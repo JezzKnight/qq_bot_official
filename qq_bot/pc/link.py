@@ -71,6 +71,8 @@ _ws_logger.setLevel(logging.WARNING)
 
 _RATE_WINDOW = 60.0
 _OWNER_HINT_LENGTH = 6
+# 截图等待上限；截图请求的有效期与之相同，客户端过期后不再回传
+SHOT_TIMEOUT_SECONDS = 20.0
 _TOKEN_BYTES = 32
 _LOGGED_TYPE_LENGTH = 32
 
@@ -100,7 +102,7 @@ class LinkLimits:
     auth_timeout: float = 10.0
     run_timeout: float = 10.0
     handle_timeout: float = 10.0
-    shot_timeout: float = 20.0
+    shot_timeout: float = SHOT_TIMEOUT_SECONDS
     close_timeout: float = 5.0
     pending_total: int = 20
     pending_per_ip: int = 5

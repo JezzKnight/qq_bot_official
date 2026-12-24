@@ -116,9 +116,19 @@ async def test_screenshot_is_sent_as_image(commands, monkeypatch, sent) -> None:
     reply.passive.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", [_rejected(), NetworkError("x"), TimeoutError()])
+@pytest.mark.parametrize("failure", [_rejected(), NetworkError("x")])
 async def test_failed_screenshot_is_told(commands, monkeypatch, failure) -> None:
     _setup(commands, monkeypatch, SHOT)
     reply = SimpleNamespace(passive=AsyncMock(), image=AsyncMock(side_effect=failure))
     await commands._pc(None, reply, "shot", "b9")
     reply.passive.assert_awaited_once_with("截图发送失败 稍后再试")
+
+
+async def test_timed_out_screenshot_may_have_been_sent(commands, monkeypatch) -> None:
+    # 超时时图可能已经送达，不能说“发送失败”
+    _setup(commands, monkeypatch, SHOT)
+    reply = SimpleNamespace(
+        passive=AsyncMock(), image=AsyncMock(side_effect=TimeoutError())
+    )
+    await commands._pc(None, reply, "shot", "b9")
+    reply.passive.assert_awaited_once_with("发送超时 可能已发出")
