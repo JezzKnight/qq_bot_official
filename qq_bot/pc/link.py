@@ -1,21 +1,27 @@
-"""电脑连接服务：TLS WebSocket、鉴权、在线会话、下发与接收。
+"""电脑连接服务：TLS WebSocket、登记与鉴权、在线会话、配对、下发与接收。
 
 并发约定（全部在同一个事件循环里）：
 
 - ``_current`` 每台设备只有一个当前会话，新连接鉴权成功就替换旧的。
 - 会话处理消息时，每次 ``await`` 之后若要改共享状态，先确认自己仍是当前会话。
-- 日志只记设备号和异常类型名：异常文字和消息内容可能带令牌或绑定码。
+- 每台设备一把锁，保护“读写 pc_bindings + 会话里的绑定集合 + 下发 bindings”。
+- 下发只经 ``run`` / ``stop`` / ``shot``：只接收 ``Binding``，写帧前同步核对
+  它仍然有效。
+- 消费配对码、替换配对状态都在没有 ``await`` 的一段里完成。
+- 日志只记设备号和异常类型名：异常文字和消息内容可能带令牌或配对码。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import secrets
 import ssl
 import time
-from collections import deque
 from dataclasses import dataclass
+from datetime import timedelta
+from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Protocol
 
@@ -24,31 +30,52 @@ from websockets.exceptions import ConnectionClosed
 from websockets.protocol import State
 
 from qq_bot.pc import store
-from qq_bot.pc.binding import hash_secret
+from qq_bot.pc.admission import Gate, RateLimit, RegisterLimit, gated_connection_class
+from qq_bot.pc.binding import (
+    CONFIRM_TTL,
+    PAIR_CODE_TTL,
+    GuessLimiter,
+    PairTicket,
+    hash_secret,
+    new_pair_code,
+    normalize_pair_code,
+)
 from qq_bot.pc.protocol import (
     LINK_PATH,
+    MAX_BINDINGS,
     MAX_FRAME_BYTES,
+    REGISTER_LIMITED,
     SUPPORTED_PROTOCOLS,
     Auth,
-    Bind,
-    Bound,
+    BindConfirm,
+    BindingInfo,
+    Bindings,
+    BindPending,
+    BindResult,
     CloseCode,
     ErrorMessage,
     Event,
     JobAck,
     JobUpdate,
+    PairCode,
+    PairRefused,
+    PairRequest,
     ProgramInfo,
     Programs,
     ProtocolError,
     Ready,
+    Register,
+    Registered,
     Run,
     RunResult,
     ShotData,
     ShotError,
+    Source,
     Stop,
     Sync,
-    Unbound,
+    Unbind,
     UnknownMessage,
+    encode_server_string,
     parse_client_message,
 )
 from qq_bot.pc.shot import PendingShot, ShotRefused
@@ -59,7 +86,7 @@ if TYPE_CHECKING:
     import asyncpg
     from websockets.http11 import Request, Response
 
-    from qq_bot.pc.binding import BindingCodes, BindTicket
+    from qq_bot.pc.binding import Identity
     from qq_bot.pc.cert import ServerIdentity
     from qq_bot.pc.config import PcConfig
     from qq_bot.pc.protocol import ClientMessage, JobReport, ServerMessage, Shot
@@ -69,12 +96,23 @@ logger = logging.getLogger(__name__)
 _ws_logger = logging.getLogger(f"{__name__}.ws")
 _ws_logger.setLevel(logging.WARNING)
 
-_RATE_WINDOW = 60.0
-_OWNER_HINT_LENGTH = 6
+_MESSAGE_WINDOW = 60.0
 # 截图等待上限；截图请求的有效期与之相同，客户端过期后不再回传
 SHOT_TIMEOUT_SECONDS = 20.0
+# 没有绑定又这么久没露面的设备会被删掉
+UNBOUND_RETENTION = timedelta(days=7)
 _TOKEN_BYTES = 32
+_REQUEST_ID_BYTES = 16
 _LOGGED_TYPE_LENGTH = 32
+
+_REFUSAL_TEXT = {
+    store.BindRefusal.DEVICE_LIMIT: "对方绑定的电脑已满",
+    store.BindRefusal.BINDING_LIMIT: "这台电脑的绑定已满",
+    store.BindRefusal.SAME_NAME: "对方已有同名的电脑",
+    store.BindRefusal.ALREADY_BOUND: "已经绑过了",
+}
+_EXPIRED_TEXT = "没等到确认 这次绑定作废"
+_VOIDED_TEXT = "这次绑定作废"
 
 
 class DeviceOffline(Exception):  # noqa: N818
@@ -87,6 +125,10 @@ class DeviceTimeout(Exception):  # noqa: N818
 
 class ShotBusy(Exception):  # noqa: N818
     """这台设备已经有一个截图请求在等。"""
+
+
+class BindingRevoked(Exception):  # noqa: N818
+    """绑定已经解除；如果帧已经发出，电脑可能已经照做。"""
 
 
 class ShotFailed(Exception):  # noqa: N818
@@ -106,8 +148,17 @@ class LinkLimits:
     close_timeout: float = 5.0
     pending_total: int = 20
     pending_per_ip: int = 5
+    # 有绑定和没绑定的会话分开计数，匿名连接挤不掉已绑定的电脑
     sessions: int = 200
+    unbound_sessions: int = 40
+    unbound_per_ip: int = 5
     messages_per_minute: int = 120
+    register_per_ip: int = 10  # 每小时
+    register_total: int = 60  # 每小时
+    pair_requests: int = 10  # 每会话，pair_window 秒内
+    pair_window: float = 600.0
+    pair_code_ttl: float = PAIR_CODE_TTL.total_seconds()
+    confirm_ttl: float = CONFIRM_TTL.total_seconds()
     # 要大于 store.LOST_GRACE_SECONDS：对账时放过的新任务到这时再查一次
     recheck_delay: float = 35.0
 
@@ -119,6 +170,31 @@ class SessionView:
     screenshot: bool = False
 
 
+class ClaimStatus(Enum):
+    PENDING = "pending"  # 等电脑上确认
+    BAD_CODE = "bad_code"  # 不存在、过期、用过，不区分
+    TOO_MANY = "too_many"  # 这个身份猜错太多次，码没有被查
+    ALREADY_BOUND = "already_bound"
+    DEVICE_LIMIT = "device_limit"
+    BINDING_LIMIT = "binding_limit"
+    SAME_NAME = "same_name"
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    status: ClaimStatus
+    device_name: str  # BAD_CODE 和 TOO_MANY 时为空
+
+
+class BindOutcome(Enum):
+    """一次待确认的结局；发起人自己取消的不通知。"""
+
+    BOUND = "bound"
+    DECLINED = "declined"
+    EXPIRED = "expired"  # 超时，或因断线、重新取码等作废
+    REFUSED = "refused"  # 确认时不满足条件或写库失败
+
+
 class LinkEvents(Protocol):
     """连接服务向上层通知。回调在独立任务里执行，可以慢，关闭时会被取消。"""
 
@@ -126,99 +202,70 @@ class LinkEvents(Protocol):
         """任务刚进入终态（库里已是 ``notify_state=pending``），每个任务一次。"""
         ...
 
-    async def device_bound(self, device: store.Device, ticket: BindTicket) -> None:
-        """绑定成功，客户端已收到令牌。"""
+    async def bind_settled(
+        self, ticket: PairTicket, device_name: str, outcome: BindOutcome
+    ) -> None:
+        """``claim`` 返回 ``PENDING`` 之后的结局，最多一次。"""
         ...
+
+
+class _Attempt:
+    """一个用掉了配对码、还没有结局的绑定请求。"""
+
+    def __init__(self, ticket: PairTicket) -> None:
+        self.ticket = ticket
+        self.request_id = secrets.token_hex(_REQUEST_ID_BYTES)
+        # 预检查通过、bind_pending 发给电脑之后才算；之前作废不通知任何人
+        self.announced = False
+        self.deadline = 0.0
+        self.timer: asyncio.Task[None] | None = None
+
+
+@dataclass(frozen=True)
+class _RunWaiter:
+    binding_id: int
+    # None 表示不会再有回应
+    future: asyncio.Future[RunResult | None]
 
 
 class _Session:
     """一条已鉴权的连接。"""
 
-    def __init__(self, ws: ServerConnection, device_id: int) -> None:
+    def __init__(
+        self,
+        ws: ServerConnection,
+        device: store.Device,
+        ip: str,
+        limits: LinkLimits,
+    ) -> None:
         self.ws = ws
-        self.device_id = device_id
+        self.device = device
+        self.device_id = device.id
+        self.ip = ip
         self.connected_at = time.time()
         self.programs: tuple[ProgramInfo, ...] = ()
         self.synced = False
         self.screenshot = False
+        self.bindings: dict[int, store.Binding] = {}
         self.shot: PendingShot | None = None
-        # None 表示连接没了，不会再有回应
-        self.waiters: dict[str, asyncio.Future[RunResult | None]] = {}
+        self.shot_binding = 0
+        self.waiters: dict[str, _RunWaiter] = {}
+        # 配对状态：没有 / 有码（code_hash）/ 待确认（attempt）
+        self.code_hash: str | None = None
+        self.code_deadline = 0.0
+        self.attempt: _Attempt | None = None
+        self.pair_rate = RateLimit(limits.pair_requests, limits.pair_window)
 
-    def retire(self) -> None:
-        """不再是当前会话：放走所有等待者。可重复调用。"""
-        for waiter in self.waiters.values():
-            if not waiter.done():
-                waiter.set_result(None)
-        self.waiters.clear()
-        if self.shot is not None:
+    def release(self, binding_id: int | None = None) -> None:
+        """放走等待者；给了 ``binding_id`` 就只放这个绑定的。可重复调用。"""
+        for job_id, waiter in list(self.waiters.items()):
+            if binding_id is None or waiter.binding_id == binding_id:
+                if not waiter.future.done():
+                    waiter.future.set_result(None)
+                del self.waiters[job_id]
+        if self.shot is not None and binding_id in (None, self.shot_binding):
             self.shot.finish(None)
             self.shot = None
-
-
-class _RateLimit:
-    def __init__(self, limit: int) -> None:
-        self._limit = limit
-        self._times: deque[float] = deque()
-
-    def allow(self, now: float) -> bool:
-        while self._times and now - self._times[0] >= _RATE_WINDOW:
-            self._times.popleft()
-        if len(self._times) >= self._limit:
-            return False
-        self._times.append(now)
-        return True
-
-
-@dataclass(frozen=True)
-class _Pending:
-    ip: str
-    accepted_at: float
-
-
-class _Gate:
-    """未鉴权连接的计数与时限起点。"""
-
-    def __init__(self, limits: LinkLimits) -> None:
-        self._limits = limits
-        self._pending: dict[ServerConnection, _Pending] = {}
-
-    def enter(self, ws: ServerConnection, ip: str) -> bool:
-        same_ip = sum(1 for entry in self._pending.values() if entry.ip == ip)
-        if (
-            len(self._pending) >= self._limits.pending_total
-            or same_ip >= self._limits.pending_per_ip
-        ):
-            return False
-        self._pending[ws] = _Pending(ip, ws.loop.time())
-        return True
-
-    def accepted_at(self, ws: ServerConnection) -> float | None:
-        entry = self._pending.get(ws)
-        return None if entry is None else entry.accepted_at
-
-    def leave(self, ws: ServerConnection) -> None:
-        self._pending.pop(ws, None)
-
-    def connections(self) -> list[ServerConnection]:
-        return list(self._pending)
-
-
-def _connection_class(gate: _Gate) -> type[ServerConnection]:
-    # connection_made 在 TLS 握手完成后、读 HTTP 请求前调用，
-    # 这里计数才能把迟迟不发请求的连接也算进上限
-    class _GatedConnection(ServerConnection):
-        def connection_made(self, transport: asyncio.BaseTransport) -> None:
-            super().connection_made(transport)
-            peer = transport.get_extra_info("peername")
-            if not gate.enter(self, str(peer[0]) if peer else ""):
-                self.transport.abort()
-
-        def connection_lost(self, exc: Exception | None) -> None:
-            gate.leave(self)
-            super().connection_lost(exc)
-
-    return _GatedConnection
 
 
 def _check_request(ws: ServerConnection, request: Request) -> Response | None:
@@ -255,27 +302,46 @@ async def _send(ws: ServerConnection, message: ServerMessage) -> None:
     await ws.send(message.model_dump_json())
 
 
+def _source(identity: Identity) -> Source:
+    return Source(kind=identity.kind, tail=identity.tail)
+
+
+def _binding_info(binding: store.Binding) -> BindingInfo:
+    return BindingInfo(
+        binding_id=binding.id,
+        kind=binding.identity.kind,
+        tail=binding.identity.tail,
+        group_tail=binding.identity.group_tail,
+        bound_at=binding.bound_at.timestamp(),
+    )
+
+
 class PcLink:
     def __init__(  # noqa: PLR0913, PLR0917
         self,
         config: PcConfig,
         identity: ServerIdentity,
         pool: asyncpg.Pool,
-        codes: BindingCodes,
         events: LinkEvents,
         limits: LinkLimits | None = None,
+        guesses: GuessLimiter | None = None,
     ) -> None:
         self._config = config
         self._identity = identity
         self._pool = pool
-        self._codes = codes
         self._events = events
         self._limits = limits or LinkLimits()
-        self._gate = _Gate(self._limits)
+        self._guesses = guesses or GuessLimiter()
+        self._gate = Gate(self._limits.pending_total, self._limits.pending_per_ip)
+        self._registrations = RegisterLimit(
+            self._limits.register_per_ip, self._limits.register_total
+        )
         self._server: Server | None = None
         self._current: dict[int, _Session] = {}
-        # drop() 时递增，作废正在途中的鉴权结果
-        self._revocations: dict[int, int] = {}
+        self._codes: dict[str, _Session] = {}  # 配对码的哈希 → 发出它的会话
+        self._locks: dict[int, asyncio.Lock] = {}
+        # 解除过的绑定号（不会复用）：挡住手里还拿着旧 Binding 的调用
+        self._revoked: set[int] = set()
         self._tasks: set[asyncio.Task[None]] = set()
 
     # ── 生命周期 ──────────────────────────────────────────
@@ -287,12 +353,16 @@ class PcLink:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_3
         context.load_cert_chain(self._identity.cert_path, self._identity.key_path)
+        try:
+            await self._purge()
+        except Exception as error:  # noqa: BLE001
+            logger.warning("清理闲置设备失败: %s", type(error).__name__)
         self._server = await serve(
             self._handle,
             self._config.listen_host,
             self._config.listen_port,
             ssl=context,
-            create_connection=_connection_class(self._gate),
+            create_connection=gated_connection_class(self._gate),
             process_request=_check_request,
             server_header=None,
             compression=None,
@@ -306,6 +376,13 @@ class PcLink:
         )
         logger.info(
             "电脑连接服务已启动 端口 %d 指纹 %s", self.port, self._identity.fingerprint
+        )
+        # 服务器串对所有人相同、不是秘密；只从日志里给出
+        logger.info(
+            "服务器串 %s",
+            encode_server_string(
+                self._config.public_address, self._identity.fingerprint
+            ),
         )
 
     @property
@@ -326,8 +403,8 @@ class PcLink:
             ws.transport.abort()
         server.close()
         await server.wait_closed()
-        for session in self._current.values():
-            session.retire()
+        for session in list(self._current.values()):
+            self._retire(session)
         self._current.clear()
         tasks = list(self._tasks)
         for task in tasks:
@@ -343,91 +420,329 @@ class PcLink:
             return None
         return SessionView(session.programs, session.connected_at, session.screenshot)
 
-    async def run(self, device_id: int, message: Run) -> RunResult:
-        """下发并等客户端应答。拒绝时任务已在库里标为 ``rejected``。"""
-        session = self._online(device_id)
+    async def claim(self, code: str, ticket: PairTicket) -> ClaimResult:
+        """有人发来配对码。``PENDING`` 只表示在等电脑确认，不产生任何权限。"""
+        identity = ticket.identity
+        if not identity.is_complete or not ticket.origin_msg_id:
+            return ClaimResult(ClaimStatus.BAD_CODE, "")
+        if self._guesses.blocked(identity):
+            return ClaimResult(ClaimStatus.TOO_MANY, "")
+        session = self._take_code(hash_secret(normalize_pair_code(code)))
         if session is None:
-            raise DeviceOffline
-        waiter: asyncio.Future[RunResult | None] = (
+            self._guesses.failed(identity)
+            return ClaimResult(ClaimStatus.BAD_CODE, "")
+        attempt = session.attempt = _Attempt(ticket)
+        try:
+            refusal = await asyncio.wait_for(
+                store.check_binding(self._pool, session.device_id, identity),
+                self._limits.handle_timeout,
+            )
+        except BaseException:
+            if session.attempt is attempt:
+                session.attempt = None
+            raise
+        if session.attempt is not attempt:
+            # 查库期间断线、重新取码或被取消
+            return ClaimResult(ClaimStatus.BAD_CODE, "")
+        name = session.device.name
+        if refusal is not None:
+            session.attempt = None
+            return ClaimResult(ClaimStatus[refusal.name], name)
+        await self._announce(session, attempt)
+        return ClaimResult(ClaimStatus.PENDING, name)
+
+    async def cancel_pending(self, identity: Identity, device_name: str) -> bool:
+        """发起人取消自己待确认的绑定；不再另发结果通知。"""
+        wanted = device_name.casefold()
+        cancelled = False
+        for session in list(self._current.values()):
+            if session.device.name.casefold() != wanted:
+                continue
+            async with self._lock(session.device_id):
+                attempt = session.attempt
+                if attempt is None or attempt.ticket.identity != identity:
+                    continue
+                self._take_attempt(session)
+                cancelled = True
+                if attempt.announced:
+                    await self._answer(session, attempt, _VOIDED_TEXT)
+        return cancelled
+
+    async def unbind(self, binding: store.Binding) -> bool:
+        """聊天里解绑。False 表示已经不在；数据库故障时抛异常，什么都不改。"""
+        device_id = binding.device.id
+        async with self._lock(device_id):
+            deleted = await asyncio.wait_for(
+                store.delete_binding(self._pool, binding.id, binding.identity),
+                self._limits.handle_timeout,
+            )
+            if not deleted:
+                return False
+            session = self._revoke(device_id, binding.id)
+            if session is not None:
+                await self._send_bindings(session)
+        return True
+
+    async def run(self, binding: store.Binding, message: Run) -> RunResult:
+        """下发并等客户端应答。拒绝时任务已在库里标为 ``rejected``。"""
+        session = self._reachable(binding)
+        future: asyncio.Future[RunResult | None] = (
             asyncio.get_running_loop().create_future()
         )
-        session.waiters[message.job_id] = waiter
+        session.waiters[message.job_id] = _RunWaiter(binding.id, future)
 
         async def exchange() -> RunResult | None:
+            # 与写帧之间不能有 await
+            self._require(session, binding)
             await _send(session.ws, message)
-            return await waiter
+            return await future
 
         try:
             result = await asyncio.wait_for(exchange(), self._limits.run_timeout)
         except (asyncio.TimeoutError, ConnectionClosed):
-            raise DeviceTimeout from None
+            result = None
         finally:
             session.waiters.pop(message.job_id, None)
         if result is None:
+            if binding.id in self._revoked:
+                raise BindingRevoked
             raise DeviceTimeout
         return result
 
-    async def shot(self, device_id: int, message: Shot) -> bytes:
+    async def shot(self, binding: store.Binding, message: Shot) -> bytes:
         """要一张截图，返回 JPEG。图片只在内存里。"""
-        session = self._online(device_id)
-        if session is None:
-            raise DeviceOffline
+        session = self._reachable(binding)
         if session.shot is not None:
             raise ShotBusy
         pending = session.shot = PendingShot(message.request_id)
+        session.shot_binding = binding.id
 
         async def exchange() -> bytes | ShotRefused | None:
+            self._require(session, binding)
             await _send(session.ws, message)
             return await pending.waiter
 
         try:
             outcome = await asyncio.wait_for(exchange(), self._limits.shot_timeout)
         except (asyncio.TimeoutError, ConnectionClosed):
-            raise DeviceTimeout from None
+            outcome = None
         finally:
             # 超时和调用方被取消时也要释放缓冲
             pending.finish(None)
             if session.shot is pending:
                 session.shot = None
+        # 图收完到这里之间也可能解绑，返回前再核对一次
+        if binding.id in self._revoked:
+            raise BindingRevoked
         if outcome is None:
             raise DeviceTimeout
         if isinstance(outcome, ShotRefused):
             raise ShotFailed(outcome.message)
         return outcome
 
-    async def stop(self, device_id: int, job_id: str) -> None:
-        session = self._online(device_id)
-        if session is None:
-            raise DeviceOffline
-        try:
-            await asyncio.wait_for(
-                _send(session.ws, Stop(job_id=job_id)), self._limits.handle_timeout
+    async def stop(self, binding: store.Binding, job_id: str) -> None:
+        """任务是否由这个绑定发起由调用方核对。"""
+        session = self._reachable(binding)
+
+        async def send() -> None:
+            self._require(session, binding)
+            await _send(
+                session.ws, Stop(job_id=job_id, source=_source(binding.identity))
             )
+
+        try:
+            await asyncio.wait_for(send(), self._limits.handle_timeout)
         except ConnectionClosed:
             raise DeviceOffline from None
         except asyncio.TimeoutError:
             raise DeviceTimeout from None
 
-    async def drop(self, device_id: int, *, unbound: bool) -> None:
-        """断开设备。``unbound`` 时先告诉客户端删除凭证。
+    # ── 绑定与配对状态 ────────────────────────────────────
 
-        要在库里删除设备或换掉令牌之后调用。
-        """
-        self._revocations[device_id] = self._revocations.get(device_id, 0) + 1
-        session = self._current.pop(device_id, None)
+    def _lock(self, device_id: int) -> asyncio.Lock:
+        return self._locks.setdefault(device_id, asyncio.Lock())
+
+    def _require(self, session: _Session, binding: store.Binding) -> None:
+        if binding.id in self._revoked or binding.id not in session.bindings:
+            raise BindingRevoked
+
+    def _reachable(self, binding: store.Binding) -> _Session:
+        if binding.id in self._revoked:
+            raise BindingRevoked
+        session = self._online(binding.device.id)
         if session is None:
+            raise DeviceOffline
+        self._require(session, binding)
+        return session
+
+    def _revoke(self, device_id: int, binding_id: int) -> _Session | None:
+        """库里删掉之后调用；返回需要下发新列表的会话。"""
+        self._revoked.add(binding_id)
+        session = self._current.get(device_id)
+        if session is not None:
+            session.bindings.pop(binding_id, None)
+            session.release(binding_id)
+        return session
+
+    async def _send_quietly(self, session: _Session, message: ServerMessage) -> None:
+        """发给仍是当前的会话；发不出去只记日志。"""
+        if not self._is_current(session):
             return
-        session.retire()
-        code = int(CloseCode.UNAUTHORIZED)
-        if unbound:
-            code = 1000
-            try:
-                await asyncio.wait_for(
-                    _send(session.ws, Unbound()), self._limits.close_timeout
-                )
-            except (asyncio.TimeoutError, ConnectionClosed):
-                logger.info("设备 %d 没有收到解绑通知", device_id)
-        await session.ws.close(code)
+        try:
+            await asyncio.wait_for(
+                _send(session.ws, message), self._limits.close_timeout
+            )
+        except (asyncio.TimeoutError, ConnectionClosed):
+            logger.info("设备 %d 没有收到 %s", session.device_id, message.type)
+
+    async def _send_bindings(self, session: _Session) -> None:
+        infos = [_binding_info(b) for b in session.bindings.values()]
+        await self._send_quietly(session, Bindings(bindings=infos))
+
+    def _take_code(self, code_hash: str) -> _Session | None:
+        """消费配对码。"""
+        session = self._codes.pop(code_hash, None)
+        if session is None:
+            return None
+        session.code_hash = None
+        if asyncio.get_running_loop().time() >= session.code_deadline:
+            return None
+        return session if self._online(session.device_id) is session else None
+
+    def _take_attempt(self, session: _Session) -> _Attempt | None:
+        attempt, session.attempt = session.attempt, None
+        if attempt is not None and attempt.timer is not None:
+            attempt.timer.cancel()
+        return attempt
+
+    def _void_pairing(self, session: _Session) -> _Attempt | None:
+        """码和待确认一起作废；返回需要告诉电脑的那个请求。"""
+        if session.code_hash is not None:
+            self._codes.pop(session.code_hash, None)
+            session.code_hash = None
+        attempt = self._take_attempt(session)
+        if attempt is None or not attempt.announced:
+            return None
+        self._settle(session, attempt, BindOutcome.EXPIRED)
+        return attempt
+
+    def _settle(
+        self, session: _Session, attempt: _Attempt, outcome: BindOutcome
+    ) -> None:
+        self._spawn(
+            self._events.bind_settled(attempt.ticket, session.device.name, outcome)
+        )
+
+    async def _answer(
+        self, session: _Session, attempt: _Attempt, message: str, *, ok: bool = False
+    ) -> None:
+        await self._send_quietly(
+            session, BindResult(request_id=attempt.request_id, ok=ok, message=message)
+        )
+
+    async def _announce(self, session: _Session, attempt: _Attempt) -> None:
+        ttl = self._limits.confirm_ttl
+        attempt.announced = True
+        attempt.deadline = asyncio.get_running_loop().time() + ttl
+        attempt.timer = self._spawn(self._expire(session, attempt))
+        identity = attempt.ticket.identity
+        await self._send_quietly(
+            session,
+            BindPending(
+                request_id=attempt.request_id,
+                kind=identity.kind,
+                tail=identity.tail,
+                group_tail=identity.group_tail,
+                expires_at=time.time() + ttl,
+            ),
+        )
+
+    async def _expire(self, session: _Session, attempt: _Attempt) -> None:
+        await asyncio.sleep(self._limits.confirm_ttl)
+        if session.attempt is not attempt:
+            return
+        attempt.timer = None  # 不能取消自己
+        self._void_pairing(session)
+        await self._answer(session, attempt, _EXPIRED_TEXT)
+
+    async def _pair_request(self, session: _Session) -> None:
+        now = asyncio.get_running_loop().time()
+        if len(session.bindings) >= MAX_BINDINGS:
+            await self._send_quietly(
+                session,
+                PairRefused(message="绑定已满 先移除几个", retry_after=0),
+            )
+            return
+        if not session.pair_rate.allow(now):
+            await self._send_quietly(
+                session,
+                PairRefused(
+                    message="取码太频繁 稍后再试",
+                    retry_after=math.ceil(session.pair_rate.retry_after(now)),
+                ),
+            )
+            return
+        voided = self._void_pairing(session)
+        code = new_pair_code()
+        session.code_hash = hash_secret(code)
+        session.code_deadline = now + self._limits.pair_code_ttl
+        self._codes[session.code_hash] = session
+        if voided is not None:
+            await self._answer(session, voided, _VOIDED_TEXT)
+        expires_at = time.time() + self._limits.pair_code_ttl
+        await self._send_quietly(session, PairCode(code=code, expires_at=expires_at))
+
+    async def _confirm(self, session: _Session, message: BindConfirm) -> None:
+        async with self._lock(session.device_id):
+            attempt = session.attempt
+            if (
+                attempt is None
+                or not attempt.announced
+                or attempt.request_id != message.request_id
+            ):
+                logger.info("设备 %d 的确认对不上请求，忽略", session.device_id)
+                return
+            if asyncio.get_running_loop().time() >= attempt.deadline:
+                self._void_pairing(session)
+                await self._answer(session, attempt, _EXPIRED_TEXT)
+                return
+            self._take_attempt(session)
+            if not message.accept:
+                self._settle(session, attempt, BindOutcome.DECLINED)
+                await self._answer(session, attempt, "已拒绝")
+                return
+            await self._write_binding(session, attempt)
+
+    async def _write_binding(self, session: _Session, attempt: _Attempt) -> None:
+        """持有设备锁时调用。会话中途被替换也照写，由新会话加载。"""
+        try:
+            result = await store.add_binding(
+                self._pool, session.device_id, attempt.ticket.identity
+            )
+        except store.DeviceGoneError:
+            result = None
+        except BaseException:
+            self._settle(session, attempt, BindOutcome.REFUSED)
+            raise
+        if not isinstance(result, store.Binding):
+            self._settle(session, attempt, BindOutcome.REFUSED)
+            text = "绑定没有成功" if result is None else _REFUSAL_TEXT[result]
+            await self._answer(session, attempt, text)
+            return
+        session.bindings[result.id] = result
+        logger.info("设备 %d 新增绑定", session.device_id)
+        self._settle(session, attempt, BindOutcome.BOUND)
+        await self._answer(session, attempt, "绑定好了", ok=True)
+        await self._send_bindings(session)
+
+    async def _unbind_from_device(self, session: _Session, binding_id: int) -> None:
+        """电脑上的移除：条件带本连接的设备号。"""
+        async with self._lock(session.device_id):
+            if await store.delete_device_binding(
+                self._pool, binding_id, session.device_id
+            ):
+                self._revoke(session.device_id, binding_id)
+            await self._send_bindings(session)
 
     # ── 连接处理 ──────────────────────────────────────────
 
@@ -439,6 +754,11 @@ class PcLink:
 
     def _is_current(self, session: _Session) -> bool:
         return self._current.get(session.device_id) is session
+
+    def _retire(self, session: _Session) -> None:
+        """不再是当前会话：放走等待者，配对状态作废。可重复调用。"""
+        session.release()
+        self._void_pairing(session)
 
     async def _handle(self, ws: ServerConnection) -> None:
         code = CloseCode.BAD_MESSAGE
@@ -460,7 +780,7 @@ class PcLink:
         accepted_at = self._gate.accepted_at(ws)
         if accepted_at is None:
             return
-        rate = _RateLimit(self._limits.messages_per_minute)
+        rate = RateLimit(self._limits.messages_per_minute, _MESSAGE_WINDOW)
         first = await self._first_message(
             ws, accepted_at + self._limits.auth_timeout, rate
         )
@@ -474,8 +794,8 @@ class PcLink:
                 "协议版本不支持 请升级客户端",
             )
             return
-        if isinstance(first, Bind):
-            await self._bind(ws, first)
+        if isinstance(first, Register):
+            await self._register(ws, first)
             return
         session = await self._authenticate(ws, first)
         if session is None:
@@ -486,9 +806,9 @@ class PcLink:
             await self._leave(session)
 
     async def _first_message(
-        self, ws: ServerConnection, deadline: float, rate: _RateLimit
-    ) -> Auth | Bind | None:
-        """读到 ``auth`` 或 ``bind`` 为止；返回 None 表示连接已按规则关闭。"""
+        self, ws: ServerConnection, deadline: float, rate: RateLimit
+    ) -> Auth | Register | None:
+        """读到 ``auth`` 或 ``register`` 为止；返回 None 表示连接已按规则关闭。"""
         while True:
             try:
                 raw = await asyncio.wait_for(
@@ -501,7 +821,7 @@ class PcLink:
                 await ws.close(CloseCode.TOO_MANY)
                 return None
             message = _parse(raw)
-            if isinstance(message, Auth | Bind):
+            if isinstance(message, Auth | Register):
                 return message
             if not isinstance(message, UnknownMessage):
                 msg = f"鉴权前收到 {message.type}"
@@ -516,83 +836,97 @@ class PcLink:
         )
         await ws.close(close)
 
-    async def _bind(self, ws: ServerConnection, message: Bind) -> None:
-        """绑定只换取令牌：回 ``bound`` 后关闭，客户端再用 ``auth`` 连接。"""
-        ticket = self._codes.consume(message.code)
-        if ticket is None:
-            await self._refuse(
-                ws, CloseCode.UNAUTHORIZED, "bad_code", "绑定码无效或已过期"
-            )
-            return
-        token = secrets.token_urlsafe(_TOKEN_BYTES)
-        try:
-            device = await asyncio.wait_for(
-                store.bind_device(
-                    self._pool, ticket.owner, message.name, hash_secret(token)
-                ),
-                self._limits.handle_timeout,
-            )
-        except store.DeviceLimitError:
-            await self._refuse(
-                ws,
-                CloseCode.UNAUTHORIZED,
-                "device_limit",
-                f"最多绑 {store.MAX_DEVICES} 台 先解绑一台",
-            )
-            return
-        # 同名重绑：旧令牌已失效，旧连接要断开
-        await self.drop(device.id, unbound=False)
-        await asyncio.wait_for(
-            _send(
-                ws,
-                Bound(
-                    device_id=device.id,
-                    token=token,
-                    name=device.name,
-                    owner_hint=ticket.owner.user_openid[-_OWNER_HINT_LENGTH:],
-                ),
-            ),
+    async def _purge(self) -> None:
+        removed = await asyncio.wait_for(
+            store.purge_unbound(self._pool, UNBOUND_RETENTION, set(self._current)),
             self._limits.handle_timeout,
         )
-        logger.info("设备 %d 绑定成功", device.id)
-        self._spawn(self._events.device_bound(device, ticket))
+        if removed:
+            logger.info("清理了 %d 台闲置的未绑定设备", removed)
+
+    async def _register(self, ws: ServerConnection, message: Register) -> None:
+        """登记只换取令牌：回 ``registered`` 后关闭，客户端再用 ``auth`` 连接。"""
+        device = None
+        token = secrets.token_urlsafe(_TOKEN_BYTES)
+        if self._registrations.allow(self._gate.ip(ws), ws.loop.time()):
+            await self._purge()
+            device = await asyncio.wait_for(
+                store.register_device(self._pool, message.name, hash_secret(token)),
+                self._limits.handle_timeout,
+            )
+        if device is None:
+            await self._refuse(
+                ws, CloseCode.TOO_MANY, REGISTER_LIMITED, "登记太多了 稍后再试"
+            )
+            return
+        await asyncio.wait_for(
+            _send(ws, Registered(device_id=device.id, token=token, name=device.name)),
+            self._limits.handle_timeout,
+        )
+        logger.info("设备 %d 登记成功", device.id)
         self._gate.leave(ws)
         await ws.close()
 
     async def _authenticate(
         self, ws: ServerConnection, message: Auth
     ) -> _Session | None:
-        generation = self._revocations.get(message.device_id, 0)
         device = await asyncio.wait_for(
             store.authenticate(
                 self._pool, message.device_id, hash_secret(message.token)
             ),
             self._limits.handle_timeout,
         )
-        if device is None or self._revocations.get(message.device_id, 0) != generation:
+        if device is None:
             await self._refuse(
-                ws, CloseCode.UNAUTHORIZED, "unauthorized", "令牌无效 请重新绑定"
+                ws, CloseCode.UNAUTHORIZED, "unauthorized", "令牌无效 请重新登记"
             )
             return None
+        # 首次加载也在锁里：加载途中的移除不能被旧结果覆盖
+        async with self._lock(device.id):
+            return await self._admit(ws, device)
+
+    def _has_room(self, device_id: int, ip: str, *, bound: bool) -> bool:
+        """同一设备的旧会话不占名额。"""
+        others = [
+            s
+            for s in self._current.values()
+            if s.device_id != device_id and bool(s.bindings) is bound
+        ]
+        if bound:
+            return len(others) < self._limits.sessions
+        return (
+            len(others) < self._limits.unbound_sessions
+            and sum(s.ip == ip for s in others) < self._limits.unbound_per_ip
+        )
+
+    async def _admit(
+        self, ws: ServerConnection, device: store.Device
+    ) -> _Session | None:
+        bindings = await asyncio.wait_for(
+            store.device_bindings(self._pool, device.id), self._limits.handle_timeout
+        )
         # 从这里到写入 _current 不能有 await
         # 查库期间就断了的连接，不能把还活着的旧会话顶掉
         if ws.state is not State.OPEN:
             return None
-        previous = self._current.get(device.id)
-        if previous is None and len(self._current) >= self._limits.sessions:
+        ip = self._gate.ip(ws)
+        if not self._has_room(device.id, ip, bound=bool(bindings)):
             await ws.close(CloseCode.TOO_MANY)
             return None
-        session = _Session(ws, device.id)
+        session = _Session(ws, device, ip, self._limits)
+        session.bindings = {b.id: b for b in bindings}
+        previous = self._current.get(device.id)
         self._current[device.id] = session
         self._gate.leave(ws)
         if previous is not None:
-            previous.retire()
+            self._retire(previous)
             self._spawn(previous.ws.close(CloseCode.REPLACED))
         try:
             await asyncio.wait_for(
                 _send(ws, Ready(server_time=time.time(), name=device.name)),
                 self._limits.handle_timeout,
             )
+            await self._send_bindings(session)
         except BaseException:
             await self._leave(session)
             raise
@@ -600,8 +934,8 @@ class PcLink:
         return session
 
     async def _leave(self, session: _Session) -> None:
-        """连接结束。已被替换或解绑的旧会话什么都不动。"""
-        session.retire()
+        """连接结束。已被替换的旧会话不动当前状态。"""
+        self._retire(session)
         if not self._is_current(session):
             return
         del self._current[session.device_id]
@@ -614,11 +948,11 @@ class PcLink:
         except Exception as error:  # noqa: BLE001
             logger.warning("记录最后在线时间失败: %s", type(error).__name__)
 
-    async def _receive(self, session: _Session, rate: _RateLimit) -> None:
+    async def _receive(self, session: _Session, rate: RateLimit) -> None:
         while True:
             raw = await session.ws.recv()
             if not self._is_current(session):
-                # 现在返回会以 1000 关闭，可能抢在替换方或 drop 给的关闭码之前
+                # 现在返回会以 1000 关闭，可能抢在替换方给的关闭码之前
                 await session.ws.wait_closed()
                 return
             message = _parse(raw)
@@ -652,11 +986,25 @@ class PcLink:
             pending = session.shot
             if pending is not None and pending.request_id == message.request_id:
                 pending.finish(ShotRefused(message.message))
+        elif isinstance(message, PairRequest | BindConfirm | Unbind):
+            await self._pairing(session, message)
         elif isinstance(message, Event):
             logger.info("设备 %d 发来事件，当前版本丢弃", session.device_id)
-        elif isinstance(message, Auth | Bind):
+        elif isinstance(message, Auth | Register):
             msg = f"鉴权后收到 {message.type}"
             raise ProtocolError(msg)
+
+    async def _pairing(
+        self, session: _Session, message: PairRequest | BindConfirm | Unbind
+    ) -> None:
+        if not session.synced:
+            logger.info("设备 %d 在 sync 之前发来配对消息，忽略", session.device_id)
+        elif isinstance(message, PairRequest):
+            await self._pair_request(session)
+        elif isinstance(message, BindConfirm):
+            await self._confirm(session, message)
+        else:
+            await self._unbind_from_device(session, message.binding_id)
 
     async def _sync(self, session: _Session, message: Sync) -> None:
         session.programs = tuple(message.programs)
@@ -717,12 +1065,12 @@ class PcLink:
                 self._pool, session.device_id, result.job_id, result.message
             )
         waiter = session.waiters.get(result.job_id)
-        if waiter is not None and not waiter.done():
-            waiter.set_result(result)
+        if waiter is not None and not waiter.future.done():
+            waiter.future.set_result(result)
 
     # ── 后台任务 ──────────────────────────────────────────
 
-    def _spawn(self, work: Coroutine[None, None, None]) -> None:
+    def _spawn(self, work: Coroutine[None, None, None]) -> asyncio.Task[None]:
         async def guarded() -> None:
             try:
                 await work
@@ -734,3 +1082,4 @@ class PcLink:
         task.add_done_callback(self._tasks.discard)
         # 任务还没开始就被取消时，里层协程没人 await，这里收掉
         task.add_done_callback(lambda _: work.close())
+        return task
