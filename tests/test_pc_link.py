@@ -1807,3 +1807,157 @@ async def test_g13_delete_failure_keeps_binding(
             assert await _close_code(ws) == 1013
         assert await _ids(db, ALICE) == [binding.id]
         await ws.close()
+
+
+# ── 写库结果不明、写库中取消、重连频率 ────────────────────
+
+
+def _after_commit(monkeypatch, name: str, then) -> None:
+    """``store.<name>`` 照常提交，然后执行 ``then``（抛错或挂住）。"""
+    real = getattr(store, name)
+
+    async def wrapped(*args):
+        await real(*args)
+        await then()
+
+    monkeypatch.setattr(store, name, wrapped)
+
+
+async def _lost_reply() -> None:
+    raise asyncio.TimeoutError
+
+
+async def _hang() -> None:
+    await asyncio.sleep(60)
+
+
+async def test_unbind_committed_but_timed_out_is_cleaned_up(
+    db, tmp_path, monkeypatch
+) -> None:
+    pc, binding = await _owned(db)
+    _after_commit(monkeypatch, "delete_binding", _lost_reply)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, pc)
+        with pytest.raises(asyncio.TimeoutError):
+            await server.link.unbind(binding)
+        assert await _recv(ws) == Bindings(bindings=[])
+        with pytest.raises(BindingRevoked):
+            await server.link.stop(binding, "x")
+        await ws.close()
+
+
+async def test_unbind_of_missing_row_clears_memory(db, tmp_path) -> None:
+    pc, binding = await _owned(db)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, pc)
+        assert await store.delete_binding(db, binding.id, ALICE)
+        assert not await server.link.unbind(binding)
+        assert await _recv(ws) == Bindings(bindings=[])
+        with pytest.raises(BindingRevoked):
+            await server.link.stop(binding, "x")
+        await ws.close()
+
+
+async def test_device_removal_committed_but_timed_out_is_revoked(
+    db, tmp_path, monkeypatch
+) -> None:
+    pc, binding = await _owned(db)
+    _after_commit(monkeypatch, "delete_device_binding", _hang)
+    async with _serving(db, tmp_path, _limits(handle_timeout=0.5)) as server:
+        ws = await _online(server, pc)
+        await _send(ws, Unbind(binding_id=binding.id))
+        assert await _close_code(ws) == 1013
+        await _eventually(lambda: binding.id in server.link._revoked)
+
+
+async def test_other_device_removal_does_not_revoke(db, tmp_path) -> None:
+    pc, binding = await _owned(db)
+    other = await _device(db, BOB)
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, pc)
+        intruder = await _online(server, other)
+        await _send(intruder, Unbind(binding_id=binding.id))
+        assert len((await _expect(intruder, Bindings)).bindings) == 1
+        await server.link.stop(binding, await _job(db, binding, "keep"))
+        assert isinstance(await _recv(ws), Stop)
+        await ws.close()
+        await intruder.close()
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_binding_write_timeout_reports_what_the_database_says(
+    db, tmp_path, monkeypatch, committed
+) -> None:
+    pc = await _device(db)
+    if committed:
+        _after_commit(monkeypatch, "add_binding", _hang)
+    else:
+
+        async def stuck(*_args: object) -> None:
+            await _hang()
+
+        monkeypatch.setattr(store, "add_binding", stuck)
+    async with _serving(db, tmp_path, _limits(handle_timeout=0.5)) as server:
+        ws = await _online(server, pc)
+        pending = await _pending(server, ws, ALICE)
+        await _send(ws, BindConfirm(request_id=pending.request_id, accept=True))
+        assert await _close_code(ws) == 1013
+        expected = BindOutcome.BOUND if committed else BindOutcome.REFUSED
+        await _eventually(lambda: server.events.outcomes == [expected])
+        assert len(await _ids(db, ALICE)) == int(committed)
+
+
+@pytest.mark.parametrize("committed", [True, False])
+async def test_cancel_waits_until_uncertain_write_is_checked(
+    db, tmp_path, monkeypatch, committed
+) -> None:
+    """写库超时、连接已经没了，但还没查清有没有提交。"""
+    pc = await _device(db, name="desk")
+    real_add, real_load = store.add_binding, store.device_bindings
+    checking, release = asyncio.Event(), asyncio.Event()
+
+    async def stuck(*args):
+        if committed:
+            await real_add(*args)
+        await _hang()
+
+    async def slow_load(*args):
+        checking.set()
+        await release.wait()
+        return await real_load(*args)
+
+    monkeypatch.setattr(store, "add_binding", stuck)
+    async with _serving(db, tmp_path, _limits(handle_timeout=2)) as server:
+        ws = await _online(server, pc)
+        pending = await _pending(server, ws, ALICE)
+        monkeypatch.setattr(store, "device_bindings", slow_load)
+        await _send(ws, BindConfirm(request_id=pending.request_id, accept=True))
+        assert await _close_code(ws) == 1013
+        await _eventually(lambda: pc.id not in server.link._current)
+        await asyncio.wait_for(checking.wait(), TIMEOUT)
+        cancel = asyncio.create_task(server.link.cancel_pending(ALICE, "DESK"))
+        await asyncio.sleep(0.1)
+        assert not cancel.done()
+        release.set()
+        assert not await asyncio.wait_for(cancel, TIMEOUT)
+        assert len(await _ids(db, ALICE)) == int(committed)
+        assert server.link._writing == {}
+
+
+async def test_reconnects_are_limited_per_device(db, tmp_path) -> None:
+    pc = await _device(db)
+    other = await _device(db)
+    async with _serving(db, tmp_path) as server:
+        # 令牌不对的不占这台设备的次数
+        async with _connect(server.uri) as ws:
+            await _send(ws, _auth(_Pc(pc.device, "wrong")))
+            assert await _close_code(ws) == 4401
+        opened = [await _online(server, pc) for _ in range(10)]
+        async with _connect(server.uri) as ws:
+            await _send(ws, _auth(pc))
+            assert await _close_code(ws) == 4429
+        # 超限的连接不能顶掉当前会话
+        assert server.link.session(pc.id) is not None
+        opened.append(await _online(server, other))
+        for ws in opened:
+            await ws.close()

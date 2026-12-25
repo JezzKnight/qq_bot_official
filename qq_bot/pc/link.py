@@ -8,6 +8,8 @@
 - 下发只经 ``run`` / ``stop`` / ``shot``：只接收 ``Binding``，写帧前同步核对
   它仍然有效。
 - 消费配对码、替换配对状态都在没有 ``await`` 的一段里完成。
+- 写库超时、取消或出错时结果不明（可能已经提交），在独立任务里持设备锁
+  重读库，让内存和通知以库为准。
 - 日志只记设备号和异常类型名：异常文字和消息内容可能带令牌或配对码。
 """
 
@@ -98,6 +100,7 @@ _ws_logger = logging.getLogger(f"{__name__}.ws")
 _ws_logger.setLevel(logging.WARNING)
 
 _MESSAGE_WINDOW = 60.0
+_AUTH_WINDOW = 60.0
 # 截图等待上限；截图请求的有效期与之相同，客户端过期后不再回传
 SHOT_TIMEOUT_SECONDS = 20.0
 # 没有绑定又这么久没露面的设备会被删掉
@@ -160,6 +163,7 @@ class LinkLimits:
     unbound_sessions: int = 40
     unbound_per_ip: int = 5
     messages_per_minute: int = 120
+    auth_per_device: int = 10  # 每分钟鉴权成功次数
     register_per_ip: int = 10  # 每小时
     register_total: int = 60  # 每小时
     pair_requests: int = 10  # 每会话，pair_window 秒内
@@ -226,6 +230,8 @@ class _Attempt:
         self.announced = False
         self.deadline = 0.0
         self.timer: asyncio.Task[None] | None = None
+        # 电脑确认后、写库结束时给出是否绑上了
+        self.written: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
 
 
 @dataclass(frozen=True)
@@ -347,6 +353,9 @@ class PcLink:
         self._current: dict[int, _Session] = {}
         self._codes: dict[str, _Session] = {}  # 配对码的哈希 → 发出它的会话
         self._locks: dict[int, asyncio.Lock] = {}
+        # 正在写库的绑定请求 → 电脑名；会话这时可能已经断开
+        self._writing: dict[_Attempt, str] = {}
+        self._auth_rates: dict[int, RateLimit] = {}
         # 解除过的绑定号（不会复用）：挡住手里还拿着旧 Binding 的调用
         self._revoked: set[int] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -475,8 +484,9 @@ class PcLink:
     async def cancel_pending(self, identity: Identity, device_name: str) -> bool:
         """发起人取消自己待确认的绑定；不再另发结果通知。
 
-        返回 False 不代表没有绑定：确认可能正在写库（这里会等它写完）。
-        调用方要再查一次 ``list_bindings``，查到就按正常解绑处理。
+        返回 False 不代表没有绑定：确认可能正在写库（这里会等它写完，电脑
+        这时断线了也一样）。调用方要再查一次 ``list_bindings``，查到就按正常
+        解绑处理。
         """
         wanted = device_name.casefold()
         cancelled = False
@@ -491,22 +501,40 @@ class PcLink:
                 cancelled = True
                 if attempt.announced:
                     await self._answer(session, attempt, _VOIDED_TEXT)
+        writing = [
+            attempt.written
+            for attempt, name in self._writing.items()
+            if name.casefold() == wanted and attempt.ticket.identity == identity
+        ]
+        if writing:
+            # ``wait`` 在调用方被取消时不会连带取消这些 future
+            await asyncio.wait(writing)
+            if any(written.result() for written in writing):
+                return False
         return cancelled
 
     async def unbind(self, binding: store.Binding) -> bool:
-        """聊天里解绑。False 表示已经不在；数据库故障时抛异常，什么都不改。"""
+        """聊天里解绑。False 表示已经不在。
+
+        数据库故障时抛异常；删除可能已经提交，随后在后台按库里的结果清理。
+        """
         device_id = binding.device.id
         async with self._lock(device_id):
-            deleted = await asyncio.wait_for(
-                store.delete_binding(self._pool, binding.id, binding.identity),
-                self._limits.handle_timeout,
-            )
-            if not deleted:
-                return False
+            try:
+                deleted = await asyncio.wait_for(
+                    store.delete_binding(self._pool, binding.id, binding.identity),
+                    self._limits.handle_timeout,
+                )
+            except BaseException:
+                self._spawn(self._reconcile(device_id, binding.id))
+                raise
+            # 没删到说明库里早就没有了，内存同样要清
+            current = self._current.get(device_id)
+            held = current is not None and binding.id in current.bindings
             session = self._revoke(device_id, binding.id)
-            if session is not None:
+            if session is not None and (deleted or held):
                 await self._send_bindings(session)
-        return True
+        return deleted
 
     async def run(self, binding: store.Binding, message: Run) -> RunResult:
         """下发并等客户端应答。拒绝时任务已在库里标为 ``rejected``。"""
@@ -612,6 +640,22 @@ class PcLink:
             session.bindings.pop(binding_id, None)
             session.release(binding_id)
         return session
+
+    async def _stored_bindings(self, device_id: int) -> list[store.Binding]:
+        return await asyncio.wait_for(
+            store.device_bindings(self._pool, device_id), self._limits.handle_timeout
+        )
+
+    async def _reconcile(self, device_id: int, binding_id: int) -> None:
+        """删除结果不明时调用：内存里有、库里没有的绑定一律解除。"""
+        async with self._lock(device_id):
+            stored = {b.id for b in await self._stored_bindings(device_id)}
+            session = self._current.get(device_id)
+            held = set() if session is None else set(session.bindings)
+            for gone in (held | {binding_id}) - stored:
+                self._revoke(device_id, gone)
+            if session is not None and held - stored:
+                await self._send_bindings(session)
 
     async def _send_quietly(self, session: _Session, message: ServerMessage) -> None:
         """发给仍是当前的会话；发不出去只记日志。"""
@@ -740,6 +784,7 @@ class PcLink:
                 self._settle(session, attempt, BindOutcome.DECLINED)
                 await self._answer(session, attempt, "已拒绝")
                 return
+            self._writing[attempt] = session.device.name
             await self._write_binding(session, attempt)
 
     async def _write_binding(self, session: _Session, attempt: _Attempt) -> None:
@@ -751,27 +796,65 @@ class PcLink:
         except store.DeviceGoneError:
             result = None
         except BaseException:
-            self._settle(session, attempt, BindOutcome.REFUSED)
+            # 超时、取消或断连时事务可能已经提交，查库后再下结论
+            check = self._spawn(self._verify_binding(session, attempt))
+            check.add_done_callback(lambda _: self._end_writing(attempt, bound=False))
             raise
         if not isinstance(result, store.Binding):
+            self._end_writing(attempt, bound=False)
             self._settle(session, attempt, BindOutcome.REFUSED)
             text = "绑定没有成功" if result is None else _REFUSAL_TEXT[result]
             await self._answer(session, attempt, text)
             return
         session.bindings[result.id] = result
+        self._end_writing(attempt, bound=True)
         logger.info("设备 %d 新增绑定", session.device_id)
         self._settle(session, attempt, BindOutcome.BOUND)
         await self._answer(session, attempt, "绑定好了", ok=True)
         await self._send_bindings(session)
 
+    def _end_writing(self, attempt: _Attempt, *, bound: bool) -> None:
+        """可重复调用，以第一次为准。"""
+        self._writing.pop(attempt, None)
+        if not attempt.written.done():
+            attempt.written.set_result(bound)
+
+    async def _verify_binding(self, session: _Session, attempt: _Attempt) -> None:
+        """写库结果不明时调用；连库也查不到就按没绑上通知。"""
+        async with self._lock(session.device_id):
+            binding = None
+            try:
+                stored = await self._stored_bindings(session.device_id)
+                identity = attempt.ticket.identity
+                binding = next((b for b in stored if b.identity == identity), None)
+            finally:
+                outcome = BindOutcome.REFUSED if binding is None else BindOutcome.BOUND
+                self._settle(session, attempt, outcome)
+            if binding is None:
+                await self._answer(session, attempt, "绑定没有成功")
+                return
+            current = self._current.get(session.device_id)
+            if current is not None:
+                current.bindings[binding.id] = binding
+            self._end_writing(attempt, bound=True)
+            await self._answer(session, attempt, "绑定好了", ok=True)
+            if current is not None:
+                await self._send_bindings(current)
+
     async def _unbind_from_device(self, session: _Session, binding_id: int) -> None:
         """电脑上的移除：条件带本连接的设备号。"""
-        async with self._lock(session.device_id):
-            if await store.delete_device_binding(
-                self._pool, binding_id, session.device_id
-            ):
-                self._revoke(session.device_id, binding_id)
-            await self._send_bindings(session)
+        device_id = session.device_id
+        async with self._lock(device_id):
+            # 别的设备的编号不能进 _revoked，否则能让别人的绑定失效
+            if binding_id in session.bindings:
+                try:
+                    await store.delete_device_binding(self._pool, binding_id, device_id)
+                except BaseException:
+                    self._spawn(self._reconcile(device_id, binding_id))
+                    raise
+                self._revoke(device_id, binding_id)
+            # 等锁期间本连接可能已被替换
+            await self._send_bindings(self._current.get(device_id, session))
 
     # ── 连接处理 ──────────────────────────────────────────
 
@@ -910,6 +993,13 @@ class PcLink:
                 ws, CloseCode.UNAUTHORIZED, "unauthorized", "令牌无效 请重新登记"
             )
             return None
+        # 同一设备反复重连会不停顶掉旧连接，而旧连接不占任何上限
+        rate = self._auth_rates.setdefault(
+            device.id, RateLimit(self._limits.auth_per_device, _AUTH_WINDOW)
+        )
+        if not rate.allow(ws.loop.time()):
+            await ws.close(CloseCode.TOO_MANY)
+            return None
         # 首次加载也在锁里：加载途中的移除不能被旧结果覆盖
         async with self._lock(device.id):
             return await self._admit(ws, device)
@@ -931,9 +1021,7 @@ class PcLink:
     async def _admit(
         self, ws: ServerConnection, device: store.Device
     ) -> _Session | None:
-        bindings = await asyncio.wait_for(
-            store.device_bindings(self._pool, device.id), self._limits.handle_timeout
-        )
+        bindings = await self._stored_bindings(device.id)
         # 从这里到写入 _current 不能有 await
         # 查库期间就断了的连接，不能把还活着的旧会话顶掉
         if ws.state is not State.OPEN:
