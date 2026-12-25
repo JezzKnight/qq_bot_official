@@ -52,32 +52,54 @@ REPORT = p.JobReport(
     finished_at=1001.5,
 )
 
+SOURCE = p.Source(kind=p.BindingKind.GROUP, tail="a1b2c3")
+BINDING = p.BindingInfo(
+    binding_id=3,
+    kind=p.BindingKind.GROUP,
+    tail="a1b2c3",
+    group_tail="d4e5f6",
+    bound_at=1000.0,
+)
+
 CLIENT_MESSAGES = [
-    p.Bind(protocol=1, code="c", name="台式机", client_version="0.1"),
-    p.Auth(protocol=1, device_id=7, token="t", client_version="0.1"),
+    p.Register(protocol=2, name="台式机", client_version="0.2"),
+    p.Auth(protocol=2, device_id=7, token="t", client_version="0.2"),
+    p.PairRequest(),
+    p.BindConfirm(request_id="r", accept=True),
+    p.Unbind(binding_id=3),
     p.Sync(programs=[PROGRAM], jobs=[REPORT]),
     p.Programs(programs=[PROGRAM], screenshot=True),
     p.ShotData(request_id="r", index=0, total=1, data="eA=="),
     p.ShotError(request_id="r", message="电脑锁屏了"),
-    p.RunResult(job_id="j1", accepted=False, code="busy", message="忙"),
+    p.RunResult(job_id="j1", accepted=False, code=p.BUSY_CODE, message="忙"),
     p.JobUpdate(job=REPORT),
     p.Event(event_id="e1", program="备份", title="备份工具", text="x", at=1.0),
 ]
 SERVER_MESSAGES = [
-    p.Bound(device_id=7, token="t", name="台式机", owner_hint="a1b2c3"),
+    p.Registered(device_id=7, token="t", name="台式机"),
     p.Ready(server_time=1000.0, name="台式机"),
+    p.PairCode(code="K7M4QX2P", expires_at=1300.0),
+    p.PairRefused(message="太频繁", retry_after=60),
+    p.BindPending(
+        request_id="r",
+        kind=p.BindingKind.PRIVATE,
+        tail="a1b2c3",
+        expires_at=1120.0,
+    ),
+    p.BindResult(request_id="r", ok=False, message="超时"),
+    p.Bindings(bindings=[BINDING]),
     p.Run(
         job_id="j1",
         program="备份",
         action="start",
         params={"keep": 1, "flag": True, "mode": "full"},
         expires_at=1030.0,
+        source=SOURCE,
     ),
-    p.Stop(job_id="j1"),
-    p.Shot(request_id="r", expires_at=1030.0),
+    p.Stop(job_id="j1", source=SOURCE),
+    p.Shot(request_id="r", expires_at=1030.0, source=SOURCE),
     p.JobAck(job_id="j1", seq=2),
-    p.Unbound(),
-    p.ErrorMessage(code="bad", message="不行"),
+    p.ErrorMessage(code=p.REGISTER_LIMITED, message="不行"),
 ]
 
 
@@ -98,6 +120,67 @@ def test_extra_fields_are_ignored() -> None:
     data["future"] = 1
     data["job"]["future"] = {"a": 1}
     assert p.parse_client_message(json.dumps(data)) == p.JobUpdate(job=REPORT)
+
+
+def test_version_two_is_the_only_supported_protocol() -> None:
+    assert p.PROTOCOL_VERSION == 2
+    assert p.SUPPORTED_PROTOCOLS == {2}
+
+
+@pytest.mark.parametrize("kind", ["bind", "bound", "unbound"])
+def test_removed_messages_are_unknown(kind) -> None:
+    frame = json.dumps({"type": kind})
+    assert p.parse_client_message(frame) == p.UnknownMessage(type=kind)
+    assert p.parse_server_message(frame) == p.UnknownMessage(type=kind)
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        '{"type": "run", "job_id": "j", "program": "x", "action": "a",'
+        ' "params": {}, "expires_at": 1}',
+        '{"type": "stop", "job_id": "j"}',
+        '{"type": "shot", "request_id": "r", "expires_at": 1}',
+    ],
+)
+def test_commands_require_a_source(frame) -> None:
+    with pytest.raises(p.ProtocolError, match="source"):
+        p.parse_server_message(frame)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        p.Auth(protocol=2, device_id=1, token="SECRET", client_version="1"),
+        p.Registered(device_id=1, token="SECRET", name="x"),
+        p.PairCode(code="SECRET", expires_at=1.0),
+    ],
+    ids=lambda m: m.type,
+)
+def test_tokens_and_pair_codes_are_not_in_repr(message) -> None:
+    assert "SECRET" not in repr(message)
+
+
+def test_binding_list_is_bounded() -> None:
+    with pytest.raises(ValueError, match="bindings"):
+        p.Bindings(bindings=[BINDING] * (p.MAX_BINDINGS + 1))
+
+
+def test_server_string_roundtrip() -> None:
+    text = p.encode_server_string("203.0.113.5:8765", "ab" * 32)
+
+    assert text.startswith("QQPCS-")
+    assert "203.0.113.5" not in text
+    server = p.decode_server_string(f"  {text}\n")
+    assert (server.a, server.f) == ("203.0.113.5:8765", "ab" * 32)
+
+
+@pytest.mark.parametrize(
+    "text", ["", "QQPC1-abc", "QQPCS-!!!", "QQPCS-e30", "QQPCS-eyJhIjoiIn0"]
+)
+def test_broken_server_string_is_rejected(text) -> None:
+    with pytest.raises(p.ProtocolError):
+        p.decode_server_string(text)
 
 
 def test_screenshot_defaults_to_unsupported() -> None:
@@ -146,8 +229,10 @@ def test_unknown_param_type_does_not_affect_other_programs() -> None:
         "[]",
         '{"no": "type"}',
         '{"type": "auth", "protocol": 1}',
-        '{"type": "bind", "protocol": 1, "code": "c", "name": "a b",'
-        ' "client_version": "1"}',
+        '{"type": "register", "protocol": 2, "name": "a b", "client_version": "1"}',
+        '{"type": "bind_confirm", "request_id": "r", "accept": "yes"}',
+        '{"type": "bind_confirm", "request_id": "r"}',
+        '{"type": "unbind", "binding_id": 0}',
     ],
 )
 def test_invalid_frame_raises_protocol_error(frame) -> None:

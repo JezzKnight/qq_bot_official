@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncpg
+
+from qq_bot.memory import migrate
+from qq_bot.memory.dsn import database_url, parse_database_url
 from qq_bot.memory.migrate import apply_migrations
 
 EXPECTED_TABLES = {
@@ -22,6 +26,7 @@ EXPECTED_TABLES = {
     "user_profile_evidence",
     "group_profile_progress",
     "pc_devices",
+    "pc_bindings",
     "pc_jobs",
 }
 
@@ -31,12 +36,12 @@ async def test_migrations_create_all_tables(db) -> None:
     assert EXPECTED_TABLES <= {r["tablename"] for r in rows}
 
 
-async def test_schema_version_is_one(db) -> None:
-    assert await db.fetchval("SELECT max(version) FROM schema_version") == 15
+async def test_schema_version_is_latest(db) -> None:
+    assert await db.fetchval("SELECT max(version) FROM schema_version") == 16
 
 
 async def test_migrations_idempotent(db) -> None:
-    assert await apply_migrations(db) == 15
+    assert await apply_migrations(db) == 16
 
 
 async def test_all_tables_and_columns_have_comments(db) -> None:
@@ -62,3 +67,62 @@ async def test_all_tables_and_columns_have_comments(db) -> None:
     )
     assert missing_tables == [], [r["relname"] for r in missing_tables]
     assert missing_columns == [], [dict(r) for r in missing_columns]
+
+
+async def test_upgrade_from_v015_rebuilds_only_the_pc_tables(monkeypatch) -> None:
+    url = parse_database_url(database_url())
+    name = "qq_bot_test_upgrade"
+    admin = await asyncpg.connect(url.render(database="postgres"))
+    try:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.execute(f'CREATE DATABASE "{name}"')
+        pool = await asyncpg.create_pool(
+            url.render(database=name), min_size=1, max_size=1
+        )
+        try:
+            every = migrate._migrations()
+            monkeypatch.setattr(
+                migrate, "_migrations", lambda: [m for m in every if m[0] <= 15]
+            )
+            assert await apply_migrations(pool) == 15
+            await pool.execute(
+                "INSERT INTO pc_devices (bot_id, user_openid, name, token_hash)"
+                " VALUES ('b', 'u', 'pc', 'h')"
+            )
+            await pool.execute(
+                "INSERT INTO pc_jobs (id, device_id, program, title, action,"
+                " state, origin_msg_id) VALUES ('j', 1, 'p', 't', 'a', 'pending', 'm')"
+            )
+            await pool.execute(
+                "INSERT INTO glossary_terms (group_id, term, term_key, definition)"
+                " VALUES (1, 'x', 'x', 'y')"
+            )
+            monkeypatch.setattr(migrate, "_migrations", lambda: every)
+
+            assert await apply_migrations(pool) == 16
+            assert await apply_migrations(pool) == 16
+
+            for table in ("pc_devices", "pc_bindings", "pc_jobs"):
+                assert await pool.fetchval(f"SELECT count(*) FROM {table}") == 0
+            assert await pool.fetchval("SELECT count(*) FROM glossary_terms") == 1
+            columns = await pool.fetch(
+                "SELECT table_name, column_name FROM information_schema.columns"
+                " WHERE table_name IN ('pc_devices', 'pc_bindings', 'pc_jobs')"
+            )
+            found = {(r["table_name"], r["column_name"]) for r in columns}
+            assert ("pc_bindings", "group_openid") in found
+            assert ("pc_jobs", "binding_id") in found
+            assert ("pc_devices", "user_openid") not in found
+            assert ("pc_devices", "bot_id") not in found
+            indexes = await pool.fetch(
+                "SELECT indexname FROM pg_indexes WHERE tablename='pc_bindings'"
+            )
+            assert {
+                "ux_pc_bindings_device_identity",
+                "ix_pc_bindings_identity",
+            } <= {r["indexname"] for r in indexes}
+        finally:
+            await pool.close()
+    finally:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.close()

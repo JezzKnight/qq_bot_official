@@ -1,4 +1,4 @@
-"""电脑连接协议（版本 1）。
+"""电脑连接协议（版本 2）。
 
 服务端与客户端 ``pc_agent`` 的唯一来源，客户端原样复制本文件，
 因此这里只能依赖标准库和 pydantic。
@@ -26,11 +26,24 @@ from pydantic import (
     model_validator,
 )
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 SUPPORTED_PROTOCOLS = frozenset({PROTOCOL_VERSION})
 LINK_PATH = "/pc/link"
 MAX_FRAME_BYTES = 64 * 1024
-BIND_PREFIX = "QQPC1-"
+SERVER_PREFIX = "QQPCS-"
+
+# 配对码：去掉容易混淆的 0 O 1 I L；客户端按四位一组加 - 显示
+PAIR_CODE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+PAIR_CODE_LENGTH = 8
+# 尾号是 openid 的后几位，只用于显示和核对
+TAIL_LENGTH = 6
+# 一台电脑的绑定上限
+MAX_BINDINGS = 20
+
+# error.code：登记太频繁或未绑定的电脑太多，随后以 4429 关闭
+REGISTER_LIMITED = "register_limited"
+# run_result.code：电脑上已有任务在跑
+BUSY_CODE = "busy"
 
 MAX_NAME_LENGTH = 16
 MAX_PROGRAMS = 50
@@ -48,7 +61,7 @@ MAX_SHOT_CHUNKS = 32
 MAX_SHOT_CHUNK_BYTES = 32 * 1024
 PARAM_TYPES = ("int", "bool", "choice")
 
-_MAX_DEVICE_ID = 2**63 - 1
+_MAX_ID = 2**63 - 1
 _MAX_SEQ = 2**31 - 1
 _MAX_TIMESTAMP = 1e11
 
@@ -74,6 +87,13 @@ class JobState(str, Enum):
         return self not in (JobState.PENDING, JobState.RUNNING)
 
 
+class BindingKind(str, Enum):
+    """绑定身份所在的会话类型。"""
+
+    PRIVATE = "private"
+    GROUP = "group"
+
+
 class CloseCode(IntEnum):
     BAD_MESSAGE = 4400
     UNAUTHORIZED = 4401
@@ -84,7 +104,7 @@ class CloseCode(IntEnum):
 
 
 class ProtocolError(ValueError):
-    """消息或绑定串不合法。异常文字不含原文，可以写日志。"""
+    """消息或服务器串不合法。异常文字不含原文，可以写日志。"""
 
 
 def _check_display_name(value: str) -> str:
@@ -134,7 +154,8 @@ Title = Annotated[str, AfterValidator(_clip_title)]
 DeviceName = Annotated[str, AfterValidator(_check_display_name)]
 ProgramName = Annotated[str, AfterValidator(_check_program_name)]
 Identifier = Annotated[str, Field(pattern=r"^[a-z0-9_]{1,32}$")]
-DeviceId = Annotated[int, Field(ge=1, le=_MAX_DEVICE_ID)]
+DeviceId = Annotated[int, Field(ge=1, le=_MAX_ID)]
+BindingId = Annotated[int, Field(ge=1, le=_MAX_ID)]
 Timestamp = Annotated[float, Field(ge=0, le=_MAX_TIMESTAMP, allow_inf_nan=False)]
 
 
@@ -222,13 +243,31 @@ class JobReport(_Model):
     attachments: list[Attachment] = Field(default_factory=list)
 
 
+class BindingInfo(_Model):
+    """电脑上的一条绑定。完整 openid 不下发，只有尾号。"""
+
+    binding_id: BindingId
+    kind: BindingKind
+    tail: str
+    group_tail: str | None = None
+    bound_at: Timestamp
+
+
+class Source(_Model):
+    """指令来自哪个身份；客户端只用来显示和记日志，不作为放行依据。"""
+
+    kind: BindingKind
+    tail: str
+
+
 # ── 客户端 → 服务端 ────────────────────────────────────────
 
 
-class Bind(_Model):
-    type: Literal["bind"] = "bind"
+class Register(_Model):
+    """首条消息（与 ``auth`` 二选一）：登记一台还没有凭证的电脑。"""
+
+    type: Literal["register"] = "register"
     protocol: int
-    code: str
     name: DeviceName
     client_version: str
 
@@ -237,8 +276,29 @@ class Auth(_Model):
     type: Literal["auth"] = "auth"
     protocol: int
     device_id: DeviceId
-    token: str
+    token: str = Field(repr=False)
     client_version: str
+
+
+class PairRequest(_Model):
+    """要一个新的配对码；旧码和待确认的请求随之作废。``sync`` 之后可发。"""
+
+    type: Literal["pair_request"] = "pair_request"
+
+
+class BindConfirm(_Model):
+    """电脑前的人对 ``bind_pending`` 的回答。"""
+
+    type: Literal["bind_confirm"] = "bind_confirm"
+    request_id: str
+    accept: StrictBool
+
+
+class Unbind(_Model):
+    """在电脑上移除一条绑定。``sync`` 之后可发；结果看下一条 ``bindings``。"""
+
+    type: Literal["unbind"] = "unbind"
+    binding_id: BindingId
 
 
 class Sync(_Model):
@@ -297,19 +357,72 @@ class ShotError(_Model):
 
 
 ClientMessage = (
-    Bind | Auth | Sync | Programs | RunResult | JobUpdate | Event | ShotData | ShotError
+    Register
+    | Auth
+    | PairRequest
+    | BindConfirm
+    | Unbind
+    | Sync
+    | Programs
+    | RunResult
+    | JobUpdate
+    | Event
+    | ShotData
+    | ShotError
 )
 
 
 # ── 服务端 → 客户端 ────────────────────────────────────────
 
 
-class Bound(_Model):
-    type: Literal["bound"] = "bound"
+class Registered(_Model):
+    """登记成功；服务端随后以 1000 关闭，客户端改用 ``auth`` 连接。"""
+
+    type: Literal["registered"] = "registered"
     device_id: DeviceId
-    token: str
+    token: str = Field(repr=False)
     name: str
-    owner_hint: str
+
+
+class PairCode(_Model):
+    type: Literal["pair_code"] = "pair_code"
+    code: str = Field(repr=False)
+    expires_at: Timestamp
+
+
+class PairRefused(_Model):
+    """这次不给配对码；连接不断。"""
+
+    type: Literal["pair_refused"] = "pair_refused"
+    message: str
+    retry_after: Annotated[int, Field(ge=0)]
+
+
+class BindPending(_Model):
+    """有人用了配对码，等本机确认。"""
+
+    type: Literal["bind_pending"] = "bind_pending"
+    request_id: str
+    kind: BindingKind
+    tail: str
+    group_tail: str | None = None
+    expires_at: Timestamp
+
+
+class BindResult(_Model):
+    """一次确认的最终结果，含超时和作废。"""
+
+    type: Literal["bind_result"] = "bind_result"
+    request_id: str
+    ok: bool
+    message: str
+
+
+class Bindings(_Model):
+    """本机全部绑定：鉴权后发一次，每次变化再发全量。"""
+
+    type: Literal["bindings"] = "bindings"
+    bindings: list[BindingInfo] = Field(max_length=MAX_BINDINGS)
 
 
 class Ready(_Model):
@@ -325,17 +438,20 @@ class Run(_Model):
     action: str
     params: ActionParams
     expires_at: Timestamp
+    source: Source
 
 
 class Stop(_Model):
     type: Literal["stop"] = "stop"
     job_id: str
+    source: Source
 
 
 class Shot(_Model):
     type: Literal["shot"] = "shot"
     request_id: str
     expires_at: Timestamp
+    source: Source
 
 
 class JobAck(_Model):
@@ -344,17 +460,26 @@ class JobAck(_Model):
     seq: int
 
 
-class Unbound(_Model):
-    type: Literal["unbound"] = "unbound"
-
-
 class ErrorMessage(_Model):
     type: Literal["error"] = "error"
     code: str
     message: str
 
 
-ServerMessage = Bound | Ready | Run | Stop | Shot | JobAck | Unbound | ErrorMessage
+ServerMessage = (
+    Registered
+    | Ready
+    | PairCode
+    | PairRefused
+    | BindPending
+    | BindResult
+    | Bindings
+    | Run
+    | Stop
+    | Shot
+    | JobAck
+    | ErrorMessage
+)
 
 
 class UnknownMessage(_Model):
@@ -364,8 +489,11 @@ class UnknownMessage(_Model):
 
 
 _CLIENT_TYPES: dict[str, type[ClientMessage]] = {
-    "bind": Bind,
+    "register": Register,
     "auth": Auth,
+    "pair_request": PairRequest,
+    "bind_confirm": BindConfirm,
+    "unbind": Unbind,
     "sync": Sync,
     "programs": Programs,
     "run_result": RunResult,
@@ -375,13 +503,17 @@ _CLIENT_TYPES: dict[str, type[ClientMessage]] = {
     "shot_error": ShotError,
 }
 _SERVER_TYPES: dict[str, type[ServerMessage]] = {
-    "bound": Bound,
+    "registered": Registered,
     "ready": Ready,
+    "pair_code": PairCode,
+    "pair_refused": PairRefused,
+    "bind_pending": BindPending,
+    "bind_result": BindResult,
+    "bindings": Bindings,
     "run": Run,
     "stop": Stop,
     "shot": Shot,
     "job_ack": JobAck,
-    "unbound": Unbound,
     "error": ErrorMessage,
 }
 
@@ -399,7 +531,7 @@ def _load_object(text: str | bytes) -> tuple[str, dict[str, object]]:
 
 
 def _validation_error(kind: str, error: ValidationError) -> ProtocolError:
-    # 只带出错位置，不带输入值：消息里可能有令牌或绑定码
+    # 只带出错位置，不带输入值：消息里可能有令牌或配对码
     places = ", ".join(
         ".".join(str(part) for part in item["loc"]) for item in error.errors()[:3]
     )
@@ -430,29 +562,35 @@ def parse_server_message(text: str | bytes) -> ServerMessage | UnknownMessage:
         raise _validation_error(kind, error) from None
 
 
-# ── 绑定串 ────────────────────────────────────────────────
+# ── 服务器串 ──────────────────────────────────────────────
 
 
-class BindPayload(_Model):
-    """绑定串内容：地址、证书指纹、绑定码。"""
+class ServerAddress(_Model):
+    """服务器串内容：地址、证书指纹。对所有人相同，不是秘密。"""
 
     a: str = Field(min_length=1)
     f: str = Field(min_length=1)
-    c: str = Field(min_length=1)
 
 
-def decode_bind_string(text: str) -> BindPayload:
-    """还原绑定串；格式不对时抛 ``ProtocolError``。"""
+def encode_server_string(address: str, fingerprint: str) -> str:
+    """整体编码，避免日志和界面里出现明文 IP 和端口。"""
+    payload = ServerAddress(a=address, f=fingerprint).model_dump_json()
+    encoded = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+    return SERVER_PREFIX + encoded.rstrip("=")
+
+
+def decode_server_string(text: str) -> ServerAddress:
+    """还原服务器串；格式不对时抛 ``ProtocolError``。"""
     value = text.strip()
-    if not value.startswith(BIND_PREFIX):
-        msg = "不是绑定串"
+    if not value.startswith(SERVER_PREFIX):
+        msg = "不是服务器串"
         raise ProtocolError(msg)
-    body = value[len(BIND_PREFIX) :]
+    body = value[len(SERVER_PREFIX) :]
     try:
         raw = base64.b64decode(
             body + "=" * (-len(body) % 4), altchars=b"-_", validate=True
         )
-        return BindPayload.model_validate_json(raw)
+        return ServerAddress.model_validate_json(raw)
     except (binascii.Error, ValueError):
-        msg = "绑定串不完整或已损坏"
+        msg = "服务器串不完整或已损坏"
         raise ProtocolError(msg) from None

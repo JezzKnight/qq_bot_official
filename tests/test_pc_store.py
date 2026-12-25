@@ -2,20 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import timedelta
+
 import pytest
 
 from qq_bot.pc import store
-from qq_bot.pc.binding import Owner
-from qq_bot.pc.protocol import JobReport, JobState
+from qq_bot.pc.binding import Identity
+from qq_bot.pc.protocol import MAX_BINDINGS, JobReport, JobState
 
-ALICE = Owner("bot1", "alice")
-BOB = Owner("bot1", "bob")
+ALICE = Identity("bot1", "", "alice")
+BOB = Identity("bot1", "", "bob")
+WEEK = timedelta(days=7)
 
 
-def _new_job(device_id: int, message_id: str = "m1") -> store.NewJob:
+async def _bind(
+    db, identity: Identity = ALICE, name: str = "台式机", token: str = "h"
+) -> store.Binding:
+    device = await store.register_device(db, name, token)
+    assert device is not None
+    return await _add(db, device.id, identity)
+
+
+async def _add(db, device_id: int, identity: Identity) -> store.Binding:
+    binding = await store.add_binding(db, device_id, identity)
+    assert isinstance(binding, store.Binding), binding
+    return binding
+
+
+def _new_job(binding: store.Binding, message_id: str = "m1") -> store.NewJob:
     return store.NewJob(
         id=store.job_id_for("bot1", message_id),
-        device_id=device_id,
+        device_id=binding.device.id,
+        binding_id=binding.id,
         program="备份",
         title="备份工具",
         action="start",
@@ -44,61 +63,257 @@ async def _age(db, job_id: str, seconds: int) -> None:
     )
 
 
-@pytest.mark.parametrize("stranger", [BOB, Owner("bot2", "alice")])
-async def test_devices_are_isolated_by_owner_and_bot(db, stranger) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h1")
-    await store.create_job(db, _new_job(device.id))
+@pytest.mark.parametrize(
+    "stranger",
+    [
+        BOB,
+        Identity("bot2", "", "alice"),
+        Identity("bot1", "group1", "alice"),
+    ],
+)
+async def test_bindings_are_isolated_by_all_three_fields(db, stranger) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding)
+    await store.create_job(db, job)
+    await store.apply_report(db, binding.device.id, _report(job.id, 1, JobState.FAILED))
+    await store.set_notify_state(db, job.id, store.NotifyState.FAILED)
 
-    assert await store.list_devices(db, stranger) == []
+    assert await store.list_bindings(db, stranger) == []
     assert await store.latest_jobs(db, stranger) == []
-    assert await store.delete_device(db, stranger, "台式机") is None
-    assert [d.id for d in await store.list_devices(db, ALICE)] == [device.id]
+    assert await store.failed_notifications(db, stranger) == []
+    assert await store.delete_binding(db, binding.id, stranger) is False
+    assert await store.list_bindings(db, ALICE) == [
+        (await store.device_bindings(db, binding.device.id))[0]
+    ]
+    assert [j.id for j in await store.failed_notifications(db, ALICE)] == [job.id]
 
 
-async def test_rebind_same_name_replaces_token(db) -> None:
-    first = await store.bind_device(db, ALICE, "PC", "old")
-    second = await store.bind_device(db, ALICE, "pc", "new")
+async def test_group_identities_of_one_openid_do_not_mix(db) -> None:
+    first = Identity("bot1", "group1", "alice")
+    second = Identity("bot1", "group2", "alice")
+    binding = await _bind(db, first)
 
-    assert second.id == first.id
-    assert await store.authenticate(db, first.id, "old") is None
-    assert await store.authenticate(db, first.id, "new") is not None
-
-
-async def test_sixth_device_is_rejected(db) -> None:
-    for index in range(5):
-        await store.bind_device(db, ALICE, f"pc{index}", "h")
-
-    with pytest.raises(store.DeviceLimitError):
-        await store.bind_device(db, ALICE, "pc5", "h")
-
-    # 到上限后重装已有电脑仍然可以
-    await store.bind_device(db, ALICE, "pc0", "h2")
-    assert len(await store.list_devices(db, ALICE)) == 5
+    assert [b.id for b in await store.list_bindings(db, first)] == [binding.id]
+    assert await store.list_bindings(db, second) == []
+    assert await store.list_bindings(db, ALICE) == []
 
 
-async def test_unbind_removes_device_and_jobs(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
-    await store.create_job(db, _new_job(device.id))
+async def test_one_device_holds_several_identities(db) -> None:
+    private = await _bind(db)
+    group = await _add(db, private.device.id, Identity("bot1", "g1", "alice"))
+    other = await _add(db, private.device.id, BOB)
 
-    assert await store.delete_device(db, ALICE, "台式机") is not None
-    assert await db.fetchval("SELECT count(*) FROM pc_jobs") == 0
+    listed = await store.device_bindings(db, private.device.id)
+    assert [b.id for b in listed] == [private.id, group.id, other.id]
+    assert [b.identity for b in listed] == [ALICE, group.identity, BOB]
+
+    assert await store.delete_binding(db, group.id, group.identity) is True
+    assert await store.delete_binding(db, group.id, group.identity) is False
+    listed = await store.device_bindings(db, private.device.id)
+    assert [b.id for b in listed] == [private.id, other.id]
+
+
+async def test_device_can_only_remove_its_own_bindings(db) -> None:
+    mine = await _bind(db)
+    theirs = await _bind(db, BOB)
+
+    assert not await store.delete_device_binding(db, theirs.id, mine.device.id)
+    assert await store.delete_device_binding(db, mine.id, mine.device.id)
+
+    assert await store.list_bindings(db, ALICE) == []
+    assert [b.id for b in await store.list_bindings(db, BOB)] == [theirs.id]
+    # 设备和令牌保留，可以立即重新绑定
+    assert await store.authenticate(db, mine.device.id, "h") is not None
+
+
+async def test_already_bound_and_same_name_are_refused(db) -> None:
+    binding = await _bind(db, name="PC")
+    twin = await store.register_device(db, "pc", "h2")
+    assert twin is not None
+
+    for check in (store.check_binding, store.add_binding):
+        assert await check(db, binding.device.id, ALICE) is (
+            store.BindRefusal.ALREADY_BOUND
+        )
+        assert await check(db, twin.id, ALICE) is store.BindRefusal.SAME_NAME
+    # 别人名下、别的会话不受影响
+    assert await store.check_binding(db, twin.id, BOB) is None
+    await _add(db, twin.id, Identity("bot1", "g1", "alice"))
+
+
+async def test_sixth_device_is_refused(db) -> None:
+    for index in range(store.MAX_DEVICES):
+        await _bind(db, name=f"pc{index}")
+    extra = await store.register_device(db, "pc5", "h")
+    assert extra is not None
+
+    for check in (store.check_binding, store.add_binding):
+        assert await check(db, extra.id, ALICE) is store.BindRefusal.DEVICE_LIMIT
+    assert len(await store.list_bindings(db, ALICE)) == 5
+
+
+async def test_device_takes_at_most_twenty_bindings(db) -> None:
+    device = await store.register_device(db, "台式机", "h")
+    assert device is not None
+    for index in range(MAX_BINDINGS):
+        await _add(db, device.id, Identity("bot1", f"g{index}", "alice"))
+
+    for check in (store.check_binding, store.add_binding):
+        assert await check(db, device.id, BOB) is store.BindRefusal.BINDING_LIMIT
+    assert len(await store.device_bindings(db, device.id)) == MAX_BINDINGS
+
+
+async def test_concurrent_binds_respect_the_device_limit(db) -> None:
+    devices = [await store.register_device(db, f"pc{i}", "h") for i in range(7)]
+
+    results = await asyncio.gather(
+        *(store.add_binding(db, device.id, ALICE) for device in devices if device)
+    )
+
+    assert sum(isinstance(r, store.Binding) for r in results) == store.MAX_DEVICES
+    assert results.count(store.BindRefusal.DEVICE_LIMIT) == 2
+
+
+async def test_binding_a_removed_device_raises(db) -> None:
+    with pytest.raises(store.DeviceGoneError):
+        await store.add_binding(db, 999, ALICE)
+
+
+async def test_unbound_devices_are_capped(db, monkeypatch) -> None:
+    monkeypatch.setattr(store, "MAX_UNBOUND_DEVICES", 2)
+    first = await store.register_device(db, "a", "h")
+    assert first is not None
+    assert await store.register_device(db, "b", "h") is not None
+    assert await store.register_device(db, "c", "h") is None
+
+    # 绑定过的不占名额
+    await _add(db, first.id, ALICE)
+    assert await store.register_device(db, "c", "h") is not None
+
+
+async def _unseen(db, device_id: int, days: int) -> None:
+    await db.execute(
+        "UPDATE pc_devices SET last_seen_at = now() - make_interval(days => $2)"
+        " WHERE id=$1",
+        device_id,
+        days,
+    )
+
+
+async def test_purge_removes_only_old_offline_unbound_devices(db) -> None:
+    bound = await _bind(db)
+    ids = []
+    for name in ("old", "online", "recent"):
+        device = await store.register_device(db, name, "h")
+        assert device is not None
+        ids.append(device.id)
+    old, online, recent = ids
+    for device_id in (bound.device.id, old, online):
+        await _unseen(db, device_id, 8)
+    await _unseen(db, recent, 6)
+
+    assert await store.purge_unbound(db, WEEK, {online}) == 1
+
+    rows = await db.fetch("SELECT id FROM pc_devices ORDER BY id")
+    assert [r["id"] for r in rows] == [bound.device.id, online, recent]
+
+
+async def test_add_binding_refreshes_last_seen(db) -> None:
+    device = await store.register_device(db, "a", "h")
+    assert device is not None
+    await _unseen(db, device.id, 8)
+
+    binding = await _add(db, device.id, ALICE)
+
+    assert binding.device.last_seen_at is not None
+    assert binding.bound_at - binding.device.last_seen_at < timedelta(seconds=1)
+
+
+async def test_purge_waits_for_a_binding_in_progress(db) -> None:
+    device = await store.register_device(db, "a", "h")
+    assert device is not None
+    await _unseen(db, device.id, 8)
+
+    # 与 add_binding 相同的顺序：先刷新设备行，再插入绑定
+    async with db.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "UPDATE pc_devices SET last_seen_at=now() WHERE id=$1", device.id
+            )
+            await conn.execute(
+                "INSERT INTO pc_bindings (device_id, bot_id, openid)"
+                " VALUES ($1, 'bot1', 'alice')",
+                device.id,
+            )
+            purge = asyncio.create_task(store.purge_unbound(db, WEEK, set()))
+            await asyncio.sleep(0.2)
+            assert not purge.done()
+        assert await asyncio.wait_for(purge, 5) == 0
+
+    assert len(await store.list_bindings(db, ALICE)) == 1
 
 
 async def test_duplicate_message_creates_one_job(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
+    binding = await _bind(db)
 
-    assert await store.create_job(db, _new_job(device.id)) is True
-    assert await store.create_job(db, _new_job(device.id)) is False
+    assert await store.create_job(db, _new_job(binding)) is store.JobCreation.CREATED
+    assert await store.create_job(db, _new_job(binding)) is store.JobCreation.DUPLICATE
 
     [job] = await store.latest_jobs(db, ALICE)
     assert job.state is JobState.PENDING
     assert job.params == {"keep": 3, "full": True}
-    assert (job.device_name, job.owner) == ("台式机", ALICE)
+    assert (job.device_name, job.binding_id, job.identity) == (
+        "台式机",
+        binding.id,
+        ALICE,
+    )
+    assert await store.get_job(db, job.id) == job
+
+
+async def test_job_needs_a_live_binding_of_that_device(db) -> None:
+    binding = await _bind(db)
+    other = await _bind(db, BOB)
+    mismatched = store.NewJob(
+        "x", other.device.id, binding.id, "p", "t", "start", {}, "m"
+    )
+
+    assert await store.create_job(db, mismatched) is store.JobCreation.REVOKED
+    await store.delete_binding(db, binding.id, ALICE)
+    assert await store.create_job(db, _new_job(binding)) is store.JobCreation.REVOKED
+    assert await db.fetchval("SELECT count(*) FROM pc_jobs") == 0
+
+
+async def test_unbinding_removes_only_that_bindings_jobs(db) -> None:
+    mine = await _bind(db)
+    theirs = await _add(db, mine.device.id, BOB)
+    await store.create_job(db, _new_job(mine, "m1"))
+    await store.create_job(db, _new_job(theirs, "m2"))
+
+    await store.delete_binding(db, mine.id, ALICE)
+
+    assert await store.get_job(db, store.job_id_for("bot1", "m1")) is None
+    assert [j.identity for j in await store.latest_jobs(db, BOB)] == [BOB]
+
+
+async def test_jobs_are_listed_per_binding_and_running_is_visible(db) -> None:
+    mine = await _bind(db)
+    theirs = await _add(db, mine.device.id, Identity("bot1", "g1", "alice"))
+    job = _new_job(mine)
+    await store.create_job(db, job)
+    assert await store.running_binding(db, mine.device.id) is None
+
+    await store.apply_report(db, mine.device.id, _report(job.id, 1, JobState.RUNNING))
+
+    assert await store.running_binding(db, mine.device.id) == mine.id
+    assert await store.latest_jobs(db, theirs.identity) == []
+    await store.apply_report(db, mine.device.id, _report(job.id, 2, JobState.STOPPED))
+    assert await store.running_binding(db, mine.device.id) is None
 
 
 async def test_stale_seq_and_terminal_state_are_not_overwritten(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
-    job = _new_job(device.id)
+    binding = await _bind(db)
+    device = binding.device
+    job = _new_job(binding)
     await store.create_job(db, job)
 
     running = _report(job.id, 3, JobState.RUNNING, "第三步")
@@ -124,23 +339,24 @@ async def test_stale_seq_and_terminal_state_are_not_overwritten(db) -> None:
 
 
 async def test_other_device_cannot_update_job(db) -> None:
-    mine = await store.bind_device(db, ALICE, "台式机", "h")
-    theirs = await store.bind_device(db, BOB, "台式机", "h")
-    job = _new_job(mine.id)
+    mine = await _bind(db)
+    theirs = await _bind(db, BOB)
+    job = _new_job(mine)
     await store.create_job(db, job)
 
     report = _report(job.id, 1, JobState.FAILED)
 
-    assert await store.apply_report(db, theirs.id, report) is None
-    assert await store.reject_job(db, theirs.id, job.id, "x") is None
+    assert await store.apply_report(db, theirs.device.id, report) is None
+    assert await store.reject_job(db, theirs.device.id, job.id, "x") is None
     [current] = await store.latest_jobs(db, ALICE)
     assert current.state is JobState.PENDING
 
 
 async def test_rejected_request_does_not_hide_running_job(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
-    running = _new_job(device.id, "m1")
-    refused = _new_job(device.id, "m2")
+    binding = await _bind(db)
+    device = binding.device
+    running = _new_job(binding, "m1")
+    refused = _new_job(binding, "m2")
     await store.create_job(db, running)
     await store.apply_report(db, device.id, _report(running.id, 1, JobState.RUNNING))
     await store.create_job(db, refused)
@@ -153,10 +369,11 @@ async def test_rejected_request_does_not_hide_running_job(db) -> None:
 
 
 async def test_reconcile_closes_only_old_unreported_jobs(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
-    old = _new_job(device.id, "old")
-    known = _new_job(device.id, "known")
-    fresh = _new_job(device.id, "fresh")
+    binding = await _bind(db)
+    device = binding.device
+    old = _new_job(binding, "old")
+    known = _new_job(binding, "known")
+    fresh = _new_job(binding, "fresh")
     for job in (old, known, fresh):
         await store.create_job(db, job)
     await _age(db, old.id, 60)
@@ -170,8 +387,9 @@ async def test_reconcile_closes_only_old_unreported_jobs(db) -> None:
 
 
 async def test_failed_notification_is_listed_until_marked_sent(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", "h")
-    job = _new_job(device.id)
+    binding = await _bind(db)
+    device = binding.device
+    job = _new_job(binding)
     await store.create_job(db, job)
     await store.apply_report(db, device.id, _report(job.id, 1, JobState.FAILED))
 
@@ -182,3 +400,20 @@ async def test_failed_notification_is_listed_until_marked_sent(db) -> None:
     assert [j.id for j in await store.failed_notifications(db, ALICE)] == [job.id]
     await store.set_notify_state(db, job.id, store.NotifyState.SENT)
     assert await store.failed_notifications(db, ALICE) == []
+
+
+async def test_close_unstarted_jobs_leaves_running_ones(db) -> None:
+    binding = await _bind(db)
+    pending = _new_job(binding, "m1")
+    running = _new_job(binding, "m2")
+    for job in (pending, running):
+        await store.create_job(db, job)
+    await store.apply_report(
+        db, binding.device.id, _report(running.id, 1, JobState.RUNNING)
+    )
+    await _age(db, pending.id, 60)
+    await _age(db, running.id, 60)
+
+    closed = await store.close_unstarted_jobs(db, binding.device.id, set(), 30)
+
+    assert [(j.id, j.identity) for j in closed] == [(pending.id, ALICE)]
