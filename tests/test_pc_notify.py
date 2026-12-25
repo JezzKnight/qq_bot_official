@@ -397,3 +397,22 @@ async def test_bind_notice_never_goes_active(db) -> None:
     ticket = PairTicket(GROUP, "bind-msg")
     await world.notifier.bind_settled(ticket, "台式机", BindOutcome.BOUND)
     assert [item[2] for item in world.sent] == ["bind-msg"]
+
+
+async def test_plain_fallback_has_no_angle_brackets(db) -> None:
+    job = await _finished(db, who=GROUP)
+    job = replace(job, summary="<@everyone> <qqbot-at-everyone />")
+    await db.execute("UPDATE pc_jobs SET summary = $1", job.summary)
+    world = _World(db, _Bot(_refused(40000)))
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert world.types == ["markdown", "text"]
+    text = world.sent[-1][1]
+    assert "<" not in text and ">" not in text
+    assert "\uff1c@everyone\uff1e" in text
+
+
+async def test_bind_notice_has_no_angle_brackets(db) -> None:
+    world = _World(db, _Bot())
+    ticket = PairTicket(GROUP, "bind-msg")
+    await world.notifier.bind_settled(ticket, "<@everyone>", BindOutcome.BOUND)
+    assert world.sent[0][1].startswith("\uff1c@everyone\uff1e 绑定好了")

@@ -273,3 +273,9 @@ def test_free_text_fields_are_bounded() -> None:
             seq=1,
             started_at=0.0,
         )
+
+
+@pytest.mark.parametrize("name", ["我@家", "我\uff20家"])
+def test_device_name_cannot_contain_at(name) -> None:
+    with pytest.raises(ValueError, match="电脑名不能含 @"):
+        p.Register(protocol=2, name=name, client_version="1")

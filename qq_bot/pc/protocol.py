@@ -116,6 +116,15 @@ def _check_display_name(value: str) -> str:
     return value
 
 
+def _check_device_name(value: str) -> str:
+    _check_display_name(value)
+    # 指令里用 @电脑名 指定电脑，名字里带 @ 会认错
+    if "@" in value or "\uff20" in value:
+        msg = "电脑名不能含 @（半角和全角都不行）"
+        raise ValueError(msg)
+    return value
+
+
 def _check_program_name(value: str) -> str:
     _check_display_name(value)
     if "@" in value or "=" in value:
@@ -151,7 +160,7 @@ def _clip_choice_value(value: str) -> str:
 
 
 Title = Annotated[str, AfterValidator(_clip_title)]
-DeviceName = Annotated[str, AfterValidator(_check_display_name)]
+DeviceName = Annotated[str, AfterValidator(_check_device_name)]
 ProgramName = Annotated[str, AfterValidator(_check_program_name)]
 Identifier = Annotated[str, Field(pattern=r"^[a-z0-9_]{1,32}$")]
 DeviceId = Annotated[int, Field(ge=1, le=_MAX_ID)]

@@ -81,6 +81,13 @@ _INERT = {ord(mark): ord(mark) + _TO_FULLWIDTH for mark in "\\`*_~[]<>#|@&"}
 # 行首才有语法含义的标记
 _LEADING_MARK = {ord(mark): ord(mark) + _TO_FULLWIDTH for mark in "-+="}
 _ORDERED_MARK = re.compile(r"^(\d+)[.)](?=\s|$)")
+# 群里的纯文本不转义，尖括号会被平台当成提及等标签解析
+_NO_TAGS = str.maketrans("<>", "\uff1c\uff1e")
+
+
+def plain_text(text: str) -> str:
+    """纯文本消息发出前统一过这里，让 ``<...>`` 只按字面显示。"""
+    return text.translate(_NO_TAGS)
 
 
 class SendBot(Protocol):
@@ -251,7 +258,7 @@ class Notifier:
             BindOutcome.EXPIRED: _EXPIRED,
             BindOutcome.REFUSED: _REFUSED,
         }[outcome]
-        message = MessageSegment.text(normalize_typing(text))
+        message = MessageSegment.text(plain_text(normalize_typing(text)))
         result = await self._attempt(
             identity, message, ticket.origin_msg_id, BOUND_MSG_SEQ
         )
@@ -266,7 +273,7 @@ class Notifier:
         text = result_text(job)
         passive = [
             MessageSegment.markdown(result_markdown(job)),
-            MessageSegment.text(normalize_typing(text)),
+            MessageSegment.text(plain_text(normalize_typing(text))),
         ]
         active = passive
         if identity.kind is BindingKind.GROUP:
@@ -274,7 +281,9 @@ class Notifier:
             prefix = f"标识 {_inert(identity.tail)} "
             active = [
                 MessageSegment.markdown(result_markdown(job, prefix)),
-                MessageSegment.text(normalize_typing(f"标识 {identity.tail} {text}")),
+                MessageSegment.text(
+                    plain_text(normalize_typing(f"标识 {identity.tail} {text}"))
+                ),
             ]
         # 按优先级排列；被拒绝的格式从列表里去掉，改走主动时不再尝试
         forms = list(zip(passive, active, strict=True))

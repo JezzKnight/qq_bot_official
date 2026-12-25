@@ -35,6 +35,7 @@ from qq_bot.pc.link import (
     ShotBusy,
     ShotFailed,
 )
+from qq_bot.pc.notify import plain_text
 from qq_bot.pc.protocol import (
     ActionInfo,
     BindConfirm,
@@ -233,13 +234,13 @@ async def test_unbound_user(db) -> None:
     chat = _Chat(db, _Link())
     for args in ("", "run demo", "stop", "shot", "unbind x", "help demo"):
         assert await chat.send(args) == NOT_BOUND
-    assert await chat.send("help") == HELP_TEXT
-    assert await chat.send("whatever") == HELP_TEXT
+    assert await chat.send("help") == plain_text(HELP_TEXT)
+    assert await chat.send("whatever") == plain_text(HELP_TEXT)
 
 
 async def test_bind_without_code(db) -> None:
     link = _Link()
-    assert await _Chat(db, link).send("bind") == HOW_TO_BIND
+    assert await _Chat(db, link).send("bind") == plain_text(HOW_TO_BIND)
     assert link.claims == []
 
 
@@ -495,7 +496,7 @@ async def test_unbind(db) -> None:
     link = _Link(online={device.id})
     chat = _Chat(db, link)
     await chat.send("run demo")
-    assert await chat.send("unbind") == "要写电脑名 /pc unbind <电脑名>"
+    assert await chat.send("unbind") == "要写电脑名 /pc unbind \uff1c电脑名\uff1e"
     assert await chat.send("unbind 台式机") == (
         "台式机 已解绑\n正在跑的程序不会停 但不会再回报"
     )
@@ -560,10 +561,10 @@ async def test_failed_result_is_carried_once(db) -> None:
     await store.set_notify_state(db, "j1", store.NotifyState.FAILED)
     chat = _Chat(db, _Link())
     for other in (ALICE_G2, ALICE, BOB_G1):
-        assert await chat.send("help", other) == HELP_TEXT
+        assert await chat.send("help", other) == plain_text(HELP_TEXT)
     first = await chat.send("help", ALICE_G1)
-    assert first == f"台式机 示例任务 没跑完\n出错了\n\n{HELP_TEXT}"
-    assert await chat.send("help", ALICE_G1) == HELP_TEXT
+    assert first == f"台式机 示例任务 没跑完\n出错了\n\n{plain_text(HELP_TEXT)}"
+    assert await chat.send("help", ALICE_G1) == plain_text(HELP_TEXT)
 
 
 async def test_g8_chat_unbind_carries_the_result_once(db) -> None:
@@ -857,3 +858,22 @@ async def test_stop_is_checked_again_by_the_link(db, tmp_path) -> None:
         )
         assert isinstance(await _recv(ws), Stop)
         await ws.close()
+
+
+async def test_reply_has_no_angle_brackets(db) -> None:
+    device = await _device(db, "<b>")
+    await _job(db, "j1")
+    await _apply(
+        db,
+        device,
+        "j1",
+        1,
+        JobState.FAILED,
+        summary="<qqbot-at-everyone />",
+    )
+    await store.set_notify_state(db, "j1", store.NotifyState.FAILED)
+    service = PcService(db, _Link())
+    reply = await service.handle(PcRequest(ALICE, "m1", ""))
+    assert "\uff1cb\uff1e 离线" in reply.text
+    assert "\uff1cqqbot-at-everyone /\uff1e" in reply.earlier
+    assert not set("<>") & set(reply.full_text)

@@ -12,7 +12,7 @@ import logging
 import secrets
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 from zoneinfo import ZoneInfo
 
@@ -37,7 +37,13 @@ from qq_bot.pc.link import (
     ShotBusy,
     ShotFailed,
 )
-from qq_bot.pc.notify import TIMED_STATES, format_duration, result_text, utc_now
+from qq_bot.pc.notify import (
+    TIMED_STATES,
+    format_duration,
+    plain_text,
+    result_text,
+    utc_now,
+)
 from qq_bot.pc.protocol import BUSY_CODE, BindingKind, JobState, Run, Shot, Source
 
 if TYPE_CHECKING:
@@ -239,6 +245,13 @@ class PcService:
 
     async def handle(self, request: PcRequest) -> PcReply:
         """处理一条指令。回复发出去之后调 ``confirm``。"""
+        reply = await self._reply(request)
+        # 回复是纯文本，里面有客户端和用户给的文字：统一在出口处理
+        return replace(
+            reply, text=plain_text(reply.text), earlier=plain_text(reply.earlier)
+        )
+
+    async def _reply(self, request: PcRequest) -> PcReply:
         # 唯一入口：取不到 openid 的人不能合成同一个身份
         if not request.identity.is_complete or not request.message_id:
             logger.warning("指令缺少身份字段或消息号，已拒绝")
