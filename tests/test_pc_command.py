@@ -9,7 +9,7 @@ import pytest
 from nonebot.adapters.qq.exception import ActionFailed, NetworkError
 from nonebot.drivers import Response
 
-from qq_bot.pc.binding import Owner
+from qq_bot.pc.binding import Identity
 from qq_bot.pc.service import PcReply, PcRequest
 
 CARRIED = PcReply("本次回复", "旧结果", ("j1",))
@@ -46,13 +46,15 @@ def _event(text: str) -> SimpleNamespace:
     return SimpleNamespace(get_message=lambda: message)
 
 
-@pytest.mark.parametrize(("group", "is_group"), [(None, False), ("g1", True)])
-async def test_identity_and_group_flag(commands, monkeypatch, group, is_group) -> None:
+@pytest.mark.parametrize(("group", "expected"), [(None, ""), ("g1", "g1")])
+async def test_identity_comes_from_the_event(
+    commands, monkeypatch, group, expected
+) -> None:
     runtime = _setup(commands, monkeypatch, PcReply("好"), group=group)
     reply = SimpleNamespace(passive=AsyncMock())
     await commands.handle_command(_event("/pc run demo"), reply, None, bot_id="b9")
     runtime.handle.assert_awaited_once_with(
-        PcRequest(Owner("b9", "openid"), is_group, "m1", "run demo")
+        PcRequest(Identity("b9", expected, "openid"), "m1", "run demo")
     )
     reply.passive.assert_awaited_once_with("好")
 
@@ -112,7 +114,7 @@ async def test_screenshot_is_sent_as_image(commands, monkeypatch, sent) -> None:
     # False 表示内容违规，image() 自己提示过了
     reply = SimpleNamespace(passive=AsyncMock(), image=AsyncMock(return_value=sent))
     await commands._pc(None, reply, "shot", "b9")
-    reply.image.assert_awaited_once_with(b"jpeg", "screenshot.jpg")
+    reply.image.assert_awaited_once_with(b"jpeg", "screenshot.jpg", passive=True)
     reply.passive.assert_not_awaited()
 
 

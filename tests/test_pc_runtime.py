@@ -11,28 +11,31 @@ import pytest
 from websockets.asyncio.client import connect
 
 from qq_bot.pc import store
-from qq_bot.pc.binding import Owner, hash_secret
+from qq_bot.pc.binding import Identity, hash_secret
 from qq_bot.pc.config import PcConfig, load_pc_config
 from qq_bot.pc.protocol import (
     Attachment,
     Auth,
+    Bindings,
     Event,
     JobAck,
     JobReport,
     JobState,
     JobUpdate,
+    Ready,
     Sync,
     parse_server_message,
 )
 from qq_bot.pc.runtime import DISABLED, NOT_STARTED, PcRuntime
-from qq_bot.pc.service import PRIVATE_ONLY, PcRequest
+from qq_bot.pc.service import PcRequest
 
-ALICE = Owner("bot1", "alice-openid")
+ALICE = Identity("bot1", "", "alice-openid")
+ALICE_G1 = Identity("bot1", "group-one", "alice-openid")
 TIMEOUT = 5
 
 
-def _request(args: str = "", *, group: bool = False) -> PcRequest:
-    return PcRequest(ALICE, group, "m1", args)
+def _request(args: str = "", who: Identity = ALICE) -> PcRequest:
+    return PcRequest(who, "m1", args)
 
 
 def _free_port() -> int:
@@ -68,7 +71,7 @@ async def test_disabled_does_not_listen(tmp_path) -> None:
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", port)
     assert (await runtime.handle(_request())).text == DISABLED
-    assert (await runtime.handle(_request(group=True))).text == PRIVATE_ONLY
+    assert (await runtime.handle(_request(who=ALICE_G1))).text == DISABLED
     runtime.bot_connected("bot1")
     await runtime.close()
     assert list(tmp_path.iterdir()) == []
@@ -154,6 +157,9 @@ class _Bot:
     async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):  # noqa: ARG002
         self.texts.append(message.data["markdown"].content)
 
+    async def send_to_group(self, group_openid, message, msg_id=None, msg_seq=None):
+        raise NotImplementedError
+
 
 async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> None:
     async def pool():
@@ -166,10 +172,15 @@ async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> N
         get_pool=pool,
         get_bot=lambda _bot_id: bot,
     )
-    device = await store.bind_device(db, ALICE, "台式机", hash_secret("token"))
+    device = await store.register_device(db, "台式机", hash_secret("token"))
+    assert device is not None
+    binding = await store.add_binding(db, device.id, ALICE)
+    assert isinstance(binding, store.Binding)
     await store.create_job(
         db,
-        store.NewJob("j1", device.id, "demo", "示例任务", "start", {}, "origin"),
+        store.NewJob(
+            "j1", device.id, binding.id, "demo", "示例任务", "start", {}, "origin"
+        ),
     )
     await runtime.start()
     try:
@@ -183,10 +194,12 @@ async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> N
             proxy=None,
         ) as ws:
             auth = Auth(
-                protocol=1, device_id=device.id, token="token", client_version="t"
+                protocol=2, device_id=device.id, token="token", client_version="t"
             )
             await ws.send(auth.model_dump_json())
-            await asyncio.wait_for(ws.recv(), TIMEOUT)
+            for expected in (Ready, Bindings):
+                raw = await asyncio.wait_for(ws.recv(), TIMEOUT)
+                assert isinstance(parse_server_message(raw), expected)
             await ws.send(Sync(programs=[], jobs=[]).model_dump_json())
             event = Event(event_id="e", program="demo", title="t", text="x", at=0)
             await ws.send(json.dumps(event.model_dump()))

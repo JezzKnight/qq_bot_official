@@ -18,11 +18,13 @@ from nonebot.adapters.qq.exception import (
 from nonebot.drivers import Response
 
 from qq_bot.pc import store
-from qq_bot.pc.binding import BindTicket, Owner, hash_secret
+from qq_bot.pc.binding import Identity, PairTicket, hash_secret
+from qq_bot.pc.link import BindOutcome
 from qq_bot.pc.notify import Notifier, result_markdown, utc_now
 from qq_bot.pc.protocol import JobReport, JobState
 
-ALICE = Owner("bot1", "alice-openid")
+ALICE = Identity("bot1", "", "alice-openid")
+GROUP = Identity("bot1", "group-openid", "member-abc123")
 
 
 def _refused(code: int, status: int = 400) -> ActionFailed:
@@ -36,15 +38,23 @@ class _Bot:
         self.failures = list(failures)
         self.types: list[str] = []
         self.sent: list[tuple[str, str, str | None, int | None]] = []
+        self.apis: list[str] = []
 
     async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):
+        await self._record("c2c", openid, message, msg_id, msg_seq)
+
+    async def send_to_group(self, group_openid, message, msg_id=None, msg_seq=None):
+        await self._record("group", group_openid, message, msg_id, msg_seq)
+
+    async def _record(self, api, target, message, msg_id, msg_seq):
+        self.apis.append(api)
         self.types.append(message.type)
         text = (
             message.data["markdown"].content
             if message.type == "markdown"
             else message.data["text"]
         )
-        self.sent.append((openid, text, msg_id, msg_seq))
+        self.sent.append((target, text, msg_id, msg_seq))
         await asyncio.sleep(0)
         failure = self.failures.pop(0) if self.failures else None
         if failure is not None:
@@ -78,12 +88,31 @@ class _World:
         assert len(self.sleeps) < 20
 
 
-async def _finished(pool, job_id: str = "j1") -> store.Job:
-    device = await store.bind_device(pool, ALICE, "台式机", hash_secret("t"))
-    await store.create_job(
+async def _bound(pool, who: Identity) -> store.Binding:
+    device = await store.register_device(pool, "台式机", hash_secret("t"))
+    assert device is not None
+    binding = await store.add_binding(pool, device.id, who)
+    assert isinstance(binding, store.Binding)
+    return binding
+
+
+async def _finished(pool, job_id: str = "j1", who: Identity = ALICE) -> store.Job:
+    binding = await _bound(pool, who)
+    device = binding.device
+    created = await store.create_job(
         pool,
-        store.NewJob(job_id, device.id, "demo", "示例任务", "start", {}, "origin"),
+        store.NewJob(
+            job_id,
+            device.id,
+            binding.id,
+            "demo",
+            "示例任务",
+            "start",
+            {},
+            "origin",
+        ),
     )
+    assert created is store.JobCreation.CREATED
     report = JobReport(
         job_id=job_id,
         program="demo",
@@ -109,7 +138,9 @@ async def test_passive_within_window(db) -> None:
     world = _World(db, _Bot())
     assert await world.notifier.deliver(job) is store.NotifyState.SENT
     ((openid, text, msg_id, seq),) = world.sent
-    assert (openid, msg_id, seq) == (ALICE.user_openid, "origin", 100)
+    assert (openid, msg_id, seq) == (ALICE.openid, "origin", 100)
+    assert world.bot is not None
+    assert world.bot.apis == ["c2c"]
     assert text == "**台式机 示例任务 跑完了 用时 不到 1 分钟**\n\n- 做了三件事"
     assert world.types == ["markdown"]
     # 已发过的不再发
@@ -270,19 +301,99 @@ async def test_concurrent_delivery_sends_once(db) -> None:
     assert len(world.sent) == 1
 
 
-async def test_unbound_device_is_not_notified(db) -> None:
+async def test_unbound_binding_is_not_notified(db) -> None:
     job = await _finished(db)
-    await store.delete_device(db, ALICE, "台式机")
+    assert await store.delete_binding(db, job.binding_id, ALICE)
     world = _World(db, _Bot())
     assert await world.notifier.deliver(job) is store.NotifyState.NONE
     assert world.sent == []
 
 
-async def test_bound_notice(db) -> None:
-    device = await store.bind_device(db, ALICE, "台式机", hash_secret("t"))
+@pytest.mark.parametrize(
+    ("failure", "hours"),
+    [
+        (NetworkError("x"), 0),  # 两次重试之间
+        (_refused(1), 0),  # Markdown 改纯文本之前
+        (_refused(40034128), 0),  # 被动改主动之前
+    ],
+)
+async def test_g7_binding_is_rechecked_before_every_send(db, failure, hours) -> None:
+    job = await _finished(db, who=GROUP)
+
+    class _Unbinding(_Bot):
+        async def _record(self, api, target, message, msg_id, msg_seq):
+            assert await store.delete_binding(db, job.binding_id, GROUP)
+            await super()._record(api, target, message, msg_id, msg_seq)
+
+    world = _World(db, _Unbinding(failure))
+    world.offset = timedelta(hours=hours)
+    assert await world.notifier.deliver(job) is store.NotifyState.NONE
+    assert len(world.sent) == 1
+
+
+async def test_group_result_goes_to_the_group(db) -> None:
+    job = await _finished(db, who=GROUP)
     world = _World(db, _Bot())
-    ticket = BindTicket(ALICE, "bind-msg", utc_now() + timedelta(minutes=10))
-    await world.notifier.device_bound(device, ticket)
-    ((_, text, msg_id, seq),) = world.sent
-    assert text == "台式机 绑定好了 标识 openid 发 /pc 看看能用什么"
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    ((target, text, msg_id, seq),) = world.sent
+    assert (target, msg_id, seq) == (GROUP.group_openid, "origin", 100)
+    assert world.bot is not None
+    assert world.bot.apis == ["group"]
+    # 被动回复显示在回复谁，不用加标识
+    assert "标识" not in text
+
+
+async def test_active_group_message_names_the_requester(db) -> None:
+    job = await _finished(db, who=GROUP)
+    world = _World(db, _Bot(_refused(40034005), _refused(1)))
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert [item[2] for item in world.sent] == ["origin", None, None]
+    assert world.types == ["markdown", "markdown", "text"]
+    assert world.sent[1][1].startswith("**标识 abc123 台式机 示例任务 跑完了")
+    assert world.sent[2][1].startswith("标识 abc123 台式机 示例任务 跑完了")
+
+
+@pytest.mark.parametrize("code", [40034105, 40034101, 40054002])
+async def test_group_refusal_is_failed(db, code) -> None:
+    job = await _finished(db, who=GROUP)
+    world = _World(db, _Bot(_refused(code), _refused(code)))
+    world.offset = timedelta(hours=2)
+    assert await world.notifier.deliver(job) is store.NotifyState.FAILED
+    assert world.bot is not None
+    assert set(world.bot.apis) == {"group"}
+
+
+async def test_flush_reaches_the_right_group(db) -> None:
+    await _finished(db, who=GROUP)
+    world = _World(db, _Bot())
+    await world.notifier.flush(GROUP.bot_id)
+    assert [item[0] for item in world.sent] == [GROUP.group_openid]
+
+
+@pytest.mark.parametrize(
+    ("who", "api"), [(ALICE, "c2c"), (GROUP, "group")], ids=["private", "group"]
+)
+@pytest.mark.parametrize(
+    ("outcome", "text"),
+    [
+        (BindOutcome.BOUND, "台式机 绑定好了 标识 {tail} 发 /pc 看看能用什么"),
+        (BindOutcome.DECLINED, "电脑上没有同意 这次绑定作废"),
+        (BindOutcome.EXPIRED, "没等到确认 这次绑定作废"),
+        (BindOutcome.REFUSED, "这次绑定没有成功 在电脑上重新取一个配对码再试"),
+    ],
+)
+async def test_bind_settled_replies_once(db, who, api, outcome, text) -> None:
+    world = _World(db, _Bot())
+    await world.notifier.bind_settled(PairTicket(who, "bind-msg"), "台式机", outcome)
+    ((_, sent, msg_id, seq),) = world.sent
+    assert sent == text.format(tail=who.tail)
     assert (msg_id, seq) == ("bind-msg", 101)
+    assert world.bot is not None
+    assert world.bot.apis == [api]
+
+
+async def test_bind_notice_never_goes_active(db) -> None:
+    world = _World(db, _Bot(_refused(40034128)))
+    ticket = PairTicket(GROUP, "bind-msg")
+    await world.notifier.bind_settled(ticket, "台式机", BindOutcome.BOUND)
+    assert [item[2] for item in world.sent] == ["bind-msg"]

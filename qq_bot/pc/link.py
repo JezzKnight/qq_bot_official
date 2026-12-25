@@ -41,6 +41,7 @@ from qq_bot.pc.binding import (
     normalize_pair_code,
 )
 from qq_bot.pc.protocol import (
+    BUSY_CODE,
     LINK_PATH,
     MAX_BINDINGS,
     MAX_FRAME_BYTES,
@@ -113,6 +114,8 @@ _REFUSAL_TEXT = {
 }
 _EXPIRED_TEXT = "没等到确认 这次绑定作废"
 _VOIDED_TEXT = "这次绑定作废"
+# 别的身份的任务细节不能落到这个身份的记录里，客户端的原文一律换掉
+_BUSY_TEXT = "正在执行其他任务"
 
 
 class DeviceOffline(Exception):  # noqa: N818
@@ -129,6 +132,10 @@ class ShotBusy(Exception):  # noqa: N818
 
 class BindingRevoked(Exception):  # noqa: N818
     """绑定已经解除；如果帧已经发出，电脑可能已经照做。"""
+
+
+class ForeignJob(Exception):  # noqa: N818
+    """要停的任务不是这个绑定发起的。"""
 
 
 class ShotFailed(Exception):  # noqa: N818
@@ -447,12 +454,30 @@ class PcLink:
         name = session.device.name
         if refusal is not None:
             session.attempt = None
+            await self._refuse_claim(session, refusal)
             return ClaimResult(ClaimStatus[refusal.name], name)
         await self._announce(session, attempt)
         return ClaimResult(ClaimStatus.PENDING, name)
 
+    async def _refuse_claim(
+        self, session: _Session, refusal: store.BindRefusal
+    ) -> None:
+        """码已经消费掉了，电脑上要能看出为什么没有待确认。"""
+        now = asyncio.get_running_loop().time()
+        await self._send_quietly(
+            session,
+            PairRefused(
+                message=f"配对码已用掉 {_REFUSAL_TEXT[refusal]}",
+                retry_after=math.ceil(session.pair_rate.retry_after(now)),
+            ),
+        )
+
     async def cancel_pending(self, identity: Identity, device_name: str) -> bool:
-        """发起人取消自己待确认的绑定；不再另发结果通知。"""
+        """发起人取消自己待确认的绑定；不再另发结果通知。
+
+        返回 False 不代表没有绑定：确认可能正在写库（这里会等它写完）。
+        调用方要再查一次 ``list_bindings``，查到就按正常解绑处理。
+        """
         wanted = device_name.casefold()
         cancelled = False
         for session in list(self._current.values()):
@@ -541,11 +566,15 @@ class PcLink:
         return outcome
 
     async def stop(self, binding: store.Binding, job_id: str) -> None:
-        """任务是否由这个绑定发起由调用方核对。"""
+        """只停这个绑定发起的任务，否则抛 ``ForeignJob``，什么都不发。"""
         session = self._reachable(binding)
 
         async def send() -> None:
+            job = await store.get_job(self._pool, job_id)
+            # 与写帧之间不能有 await
             self._require(session, binding)
+            if job is None or job.binding_id != binding.id:
+                raise ForeignJob
             await _send(
                 session.ws, Stop(job_id=job_id, source=_source(binding.identity))
             )
@@ -1061,8 +1090,9 @@ class PcLink:
     async def _run_result(self, session: _Session, result: RunResult) -> None:
         # 超时之后才到的拒绝也要落库；reject_job 只改本设备的 pending 任务
         if not result.accepted and _storable(result.job_id):
+            message = _BUSY_TEXT if result.code == BUSY_CODE else result.message
             await store.reject_job(
-                self._pool, session.device_id, result.job_id, result.message
+                self._pool, session.device_id, result.job_id, message
             )
         waiter = session.waiters.get(result.job_id)
         if waiter is not None and not waiter.future.done():

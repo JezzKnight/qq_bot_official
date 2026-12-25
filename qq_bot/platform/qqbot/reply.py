@@ -36,6 +36,8 @@ def _strip_trailing_period(text: str) -> str:
     if text.endswith(".") and not text.endswith(".."):
         return text[:-1].rstrip()
     return text
+
+
 # QQ 开放平台：40034006 = 消息内容违规
 CONTENT_VIOLATION_CODE = 40034006
 CONTENT_VIOLATION_NOTICE = "发送图片失败，消息内容违规 QAQ"
@@ -138,13 +140,18 @@ class QQReply:
             logger.warning("QQ 引用消息发送失败，降级为普通主动消息", exc_info=True)
             await self.text(content)
 
-    async def image(self, data: bytes, name: str = "") -> bool:
-        """发送图片；内容违规时只提示一次并返回 False，调用方可提前结束批量发图。"""
+    async def image(
+        self, data: bytes, name: str = "", *, passive: bool = False
+    ) -> bool:
+        """发送图片；内容违规时只提示一次并返回 False，调用方可提前结束批量发图。
+
+        默认先走主动消息；``passive`` 时只回复原消息，违规提示也一样。
+        """
         if self._violation_notified:
             return False
         seg = MessageSegment.file_image(data, name or "image.png")
         try:
-            await self._send(seg, passive=False)
+            await self._send(seg, passive=passive)
             return True  # noqa: TRY300
         except ActionFailed as exc:
             if exc.code == CONTENT_VIOLATION_CODE or "违规" in (exc.message or ""):
@@ -153,17 +160,18 @@ class QQReply:
                     exc.code,
                     exc.message,
                 )
-                await self._notify_content_violation()
+                await self._notify_content_violation(passive=passive)
                 return False
             raise
 
-    async def _notify_content_violation(self) -> None:
+    async def _notify_content_violation(self, *, passive: bool) -> None:
         """违规提示只发一次；提示本身失败也不能再抛异常拖垮 handler。"""
         if self._violation_notified:
             return
         self._violation_notified = True
         try:
-            await self.text(CONTENT_VIOLATION_NOTICE)
+            send = self.passive if passive else self.text
+            await send(CONTENT_VIOLATION_NOTICE)
         except Exception:
             logger.exception("发送内容违规提示失败")
 

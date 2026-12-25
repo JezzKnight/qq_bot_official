@@ -1,11 +1,14 @@
 """``/pc`` 指令与回复文案。
 
-所有查询和下发都带 ``(bot_id, user_openid)``：别人的电脑和不存在的电脑
-在这里没有区别。
+查电脑和任务一律带完整的 ``Identity``：别人的电脑和不存在的电脑在这里
+没有区别。群里的回复全群可见，只能出现发起人自己的电脑名、程序标题、
+进度、结果和尾号。
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import secrets
 import time
 from collections import deque
@@ -24,39 +27,49 @@ from qq_bot.pc.actions import (
     resolve,
     value_hint,
 )
-from qq_bot.pc.binding import encode_bind_string
+from qq_bot.pc.binding import CONFIRM_TTL, PairTicket
 from qq_bot.pc.link import (
     SHOT_TIMEOUT_SECONDS,
+    BindingRevoked,
+    ClaimStatus,
     DeviceOffline,
     DeviceTimeout,
     ShotBusy,
     ShotFailed,
 )
 from qq_bot.pc.notify import TIMED_STATES, format_duration, result_text, utc_now
-from qq_bot.pc.protocol import JobState, Run, Shot
+from qq_bot.pc.protocol import BUSY_CODE, BindingKind, JobState, Run, Shot, Source
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import datetime
 
-    from qq_bot.pc.binding import BindingCodes, Owner
-    from qq_bot.pc.link import SessionView
+    from qq_bot.pc.binding import Identity
+    from qq_bot.pc.link import ClaimResult, SessionView
     from qq_bot.pc.protocol import ProgramInfo, RunResult
+
+logger = logging.getLogger(__name__)
 
 RUN_TTL_SECONDS = 30
 # 一条回复里最多带出的未送达结果
 MAX_CARRIED = 5
-# 记住最近处理过的截图消息，重复到达时不再截一次
-RECENT_SHOTS = 100
+# 记住最近处理过的截图和绑定消息，重复到达时不再处理
+RECENT_MESSAGES = 100
 _ZONE = ZoneInfo("Asia/Shanghai")
 _FULLWIDTH_AT = "\uff20"
 
-PRIVATE_ONLY = "电脑操作只能私聊我用"
-NOT_BOUND = "你还没绑定电脑 发 /pc bind 开始"
+UNIDENTIFIED = "认不出你的身份 这条指令没有执行"
+NOT_BOUND = "你在这里还没绑定电脑 发 /pc bind 看怎么绑"
 NO_JOB = "现在没有在跑的任务"
+NOT_YOUR_JOB = "正在跑的任务不是在这里发起的 到发起的地方停 或在电脑上停"
+HOW_TO_BIND = """在电脑客户端点 获取配对码 然后在这里发 /pc bind <配对码>
+每个群和私聊要各绑一次"""
+BAD_CODE = "配对码不对或已过期 在电脑上重新取一个"
+TOO_MANY_GUESSES = "试得太多了 10 分钟后再来"
+CANCELLED = "已取消这次绑定"
 HELP_TEXT = """电脑操作指令
 /pc 看电脑和任务状态
-/pc bind 绑定电脑
+/pc bind <配对码> 绑定电脑
 /pc run <程序> [动作] [参数=值] [@电脑]
 /pc stop [@电脑]
 /pc shot [@电脑] 看当前屏幕 要先在电脑客户端里开启
@@ -76,8 +89,7 @@ _PAST = {
 
 @dataclass(frozen=True)
 class PcRequest:
-    owner: Owner
-    is_group: bool
+    identity: Identity
     message_id: str
     args: str
 
@@ -104,10 +116,12 @@ class LinkPort(Protocol):
     """``PcLink`` 中指令用到的部分。"""
 
     def session(self, device_id: int) -> SessionView | None: ...
-    async def run(self, device_id: int, message: Run) -> RunResult: ...
-    async def stop(self, device_id: int, job_id: str) -> None: ...
-    async def shot(self, device_id: int, message: Shot) -> bytes: ...
-    async def drop(self, device_id: int, *, unbound: bool) -> None: ...
+    async def claim(self, code: str, ticket: PairTicket) -> ClaimResult: ...
+    async def cancel_pending(self, identity: Identity, device_name: str) -> bool: ...
+    async def unbind(self, binding: store.Binding) -> bool: ...
+    async def run(self, binding: store.Binding, message: Run) -> RunResult: ...
+    async def stop(self, binding: store.Binding, job_id: str) -> None: ...
+    async def shot(self, binding: store.Binding, message: Shot) -> bytes: ...
 
 
 @dataclass(frozen=True)
@@ -133,12 +147,53 @@ def _split(args: str) -> _Words | ActionError:
     return _Words(words, devices[0] if devices else None)
 
 
-def _find_device(devices: list[store.Device], name: str) -> store.Device | ActionError:
-    for device in devices:
-        if device.name.lower() == name.lower():
-            return device
-    names = " ".join(device.name for device in devices)
+def _find(bindings: list[store.Binding], name: str) -> store.Binding | ActionError:
+    """只在本人的绑定里按名字找；重名时不猜。"""
+    found = [b for b in bindings if b.device.name.lower() == name.lower()]
+    if len(found) == 1:
+        return found[0]
+    if found:
+        return ActionError(f"你有多台叫 {name} 的电脑 先在电脑上移除到只剩一台")
+    if not bindings:
+        return ActionError(NOT_BOUND)
+    names = " ".join(b.device.name for b in bindings)
     return ActionError(f"没有叫 {name} 的电脑 你的电脑有 {names}")
+
+
+def _source(identity: Identity) -> Source:
+    return Source(kind=identity.kind, tail=identity.tail)
+
+
+def _revoked(device: store.Device) -> str:
+    return f"{device.name} 已经解绑"
+
+
+def _other_job(device: store.Device) -> str:
+    return f"{device.name} 正在执行其他任务 等它结束再试"
+
+
+def _claim_text(result: ClaimResult, identity: Identity) -> str:
+    name = result.device_name
+    if result.status is ClaimStatus.PENDING:
+        minutes = int(CONFIRM_TTL.total_seconds() // 60)
+        return (
+            f"去电脑上点确认 {minutes} 分钟内有效\n"
+            f"你的标识 {identity.tail} 和电脑上显示的一致才点"
+        )
+    return {
+        ClaimStatus.BAD_CODE: BAD_CODE,
+        ClaimStatus.TOO_MANY: TOO_MANY_GUESSES,
+        ClaimStatus.ALREADY_BOUND: f"{name} 已经绑过了",
+        ClaimStatus.DEVICE_LIMIT: (
+            f"你在这里已绑满 {store.MAX_DEVICES} 台 先解绑一台 再取新的配对码"
+        ),
+        ClaimStatus.BINDING_LIMIT: (
+            f"{name} 的绑定太多了 先在电脑上移除几个 再取新的配对码"
+        ),
+        ClaimStatus.SAME_NAME: (
+            f"你在这里已有一台叫 {name} 的电脑 先发 /pc unbind {name} 再取新的配对码"
+        ),
+    }[result.status]
 
 
 def _names(programs: tuple[ProgramInfo, ...]) -> str:
@@ -170,37 +225,40 @@ def _usage(program: ProgramInfo, device_name: str) -> list[str]:
 
 
 class PcService:
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         pool: asyncpg.Pool,
         link: LinkPort,
-        codes: BindingCodes,
         *,
-        public_address: str,
-        fingerprint: str,
         clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._pool = pool
         self._link = link
-        self._codes = codes
-        self._address = public_address
-        self._fingerprint = fingerprint
         self._clock = clock
-        self._recent_shots: deque[tuple[str, str]] = deque(maxlen=RECENT_SHOTS)
+        self._recent: deque[tuple[str, str]] = deque(maxlen=RECENT_MESSAGES)
 
     async def handle(self, request: PcRequest) -> PcReply:
         """处理一条指令。回复发出去之后调 ``confirm``。"""
-        if request.is_group:
-            return PcReply(PRIVATE_ONLY)
-        # 先取未送达的结果：解绑会级联删除任务记录
-        failed = (await store.failed_notifications(self._pool, request.owner))[
-            :MAX_CARRIED
-        ]
-        text = await self._dispatch(request)
+        # 唯一入口：取不到 openid 的人不能合成同一个身份
+        if not request.identity.is_complete or not request.message_id:
+            logger.warning("指令缺少身份字段或消息号，已拒绝")
+            return PcReply(UNIDENTIFIED)
+        parsed = _split(request.args)
+        if isinstance(parsed, ActionError):
+            return PcReply(parsed.message)
+        # 解绑会级联删除任务记录，要先取；其他指令执行完再取，
+        # 执行期间被移除的绑定不会再带出结果
+        unbinding = bool(parsed.words) and parsed.words[0].casefold() == "unbind"
+        failed = await self._failed(request.identity) if unbinding else []
+        text = await self._dispatch(request, parsed)
         if isinstance(text, bytes):
             # 图片带不了文字，未送达的结果留到下一条指令
             return PcReply("", image=text)
-        if not text or not failed:
+        if not text:
+            return PcReply(text)
+        if not unbinding:
+            failed = await self._failed(request.identity)
+        if not failed:
             return PcReply(text)
         earlier = "\n".join(result_text(job) for job in failed)
         return PcReply(text, earlier, tuple(job.id for job in failed))
@@ -209,66 +267,77 @@ class PcService:
         for job_id in reply.carried:
             await store.set_notify_state(self._pool, job_id, store.NotifyState.SENT)
 
-    async def _dispatch(self, request: PcRequest) -> str | bytes:  # noqa: PLR0911
-        parsed = _split(request.args)
-        if isinstance(parsed, ActionError):
-            return parsed.message
+    async def _failed(self, identity: Identity) -> list[store.Job]:
+        return (await store.failed_notifications(self._pool, identity))[:MAX_CARRIED]
+
+    async def _dispatch(  # noqa: PLR0911
+        self, request: PcRequest, parsed: _Words
+    ) -> str | bytes:
         command = parsed.words[0].casefold() if parsed.words else ""
         rest = parsed.words[1:]
+        identity = request.identity
         if command == "":
-            return await self._status(request.owner, parsed.device)
+            return await self._status(identity, parsed.device)
         if command == "bind":
-            return await self._bind(request)
+            return await self._bind(request, rest)
         if command == "run":
             return await self._run(request, rest, parsed.device)
         if command == "stop":
-            return await self._stop(request.owner, parsed.device)
+            return await self._stop(identity, parsed.device)
         if command == "shot":
             return await self._shot(request, parsed.device)
         if command == "unbind":
             name = parsed.device or (rest[0] if rest else None)
-            return await self._unbind(request.owner, name)
+            return await self._unbind(identity, name)
         if command == "help" and rest:
-            return await self._help(request.owner, rest[0], parsed.device)
+            return await self._help(identity, rest[0], parsed.device)
         return HELP_TEXT
+
+    def _seen(self, request: PcRequest) -> bool:
+        key = (request.identity.bot_id, request.message_id)
+        if key in self._recent:
+            return True
+        self._recent.append(key)
+        return False
 
     # ── 子指令 ────────────────────────────────────────────
 
-    async def _bind(self, request: PcRequest) -> str:
-        devices = await store.list_devices(self._pool, request.owner)
-        # 满了也签发：同名重绑是重装，不占新名额；新名字由连接服务拒绝
-        full = (
-            f"已绑满 {store.MAX_DEVICES} 台 只能填已有的电脑名重装 新电脑先解绑一台\n"
-            if len(devices) >= store.MAX_DEVICES
-            else ""
-        )
-        code = self._codes.issue(request.owner, request.message_id)
-        return (
-            "在电脑客户端里粘贴下面这串 10 分钟内有效 只能用一次\n"
-            "别人发给你的绑定串不要用 用了对方就能操作你的电脑\n"
-            + full
-            + encode_bind_string(self._address, self._fingerprint, code)
-        )
+    async def _bind(self, request: PcRequest, words: list[str]) -> str:
+        if not words:
+            return HOW_TO_BIND
+        # 码只能用一次：重复到达的消息再查一遍会被算成猜错
+        if self._seen(request):
+            return ""
+        ticket = PairTicket(request.identity, request.message_id)
+        result = await self._link.claim("".join(words), ticket)
+        return _claim_text(result, request.identity)
 
-    async def _status(self, owner: Owner, name: str | None) -> str:
-        devices = await store.list_devices(self._pool, owner)
-        if not devices:
+    async def _status(  # noqa: C901
+        self, identity: Identity, name: str | None
+    ) -> str:
+        bindings = await store.list_bindings(self._pool, identity)
+        if not bindings:
             return NOT_BOUND
         if name is not None:
-            found = _find_device(devices, name)
+            found = _find(bindings, name)
             if isinstance(found, ActionError):
                 return found.message
-            devices = [found]
-        jobs = await self._latest(owner)
+            bindings = [found]
+        jobs = await self._latest(identity)
         lines: list[str] = []
-        for device in devices:
+        for binding in bindings:
+            device = binding.device
             session = self._link.session(device.id)
             if session is None:
-                seen = self._last_seen(device)
-                lines.append(f"{device.name} 离线{seen}")
+                lines.append(f"{device.name} 离线{self._last_seen(device)}")
             else:
                 lines.append(f"{device.name} 在线")
-            job = jobs.get(device.id)
+            job = jobs.get(binding.id)
+            if await self._busy_elsewhere(binding):
+                # 别的身份的任务：只说有，不说是什么
+                lines.append("  正在执行其他任务")
+                if job is not None and job.state.is_terminal:
+                    job = None
             if job is not None:
                 lines.extend(f"  {line}" for line in self._job_lines(job))
             if session is not None:
@@ -281,21 +350,24 @@ class PcService:
     async def _run(  # noqa: PLR0911
         self, request: PcRequest, words: list[str], name: str | None
     ) -> str:
-        owner = request.owner
-        job_id = store.job_id_for(owner.bot_id, request.message_id)
+        identity = request.identity
+        job_id = store.job_id_for(identity.bot_id, request.message_id)
         # 同一条消息重复到达：不下发也不回复
         if await store.get_job(self._pool, job_id) is not None:
             return ""
-        device = await self._pick(owner, name)
-        if isinstance(device, ActionError):
-            return device.message
+        binding = await self._pick(identity, name)
+        if isinstance(binding, ActionError):
+            return binding.message
+        device = binding.device
         session = self._link.session(device.id)
         if session is None:
             return self._offline(device)
-        job = (await self._latest(owner)).get(device.id)
+        job = (await self._latest(identity)).get(binding.id)
         if job is not None and job.state is JobState.RUNNING:
             elapsed = format_duration(self._clock() - job.created_at)
             return f"{device.name} 正在跑 {job.title} 已经 {elapsed} 要停就发 /pc stop"
+        if await self._busy_elsewhere(binding):
+            return _other_job(device)
         if words and find_program(session.programs, words[0]) is None:
             usable = _names(session.programs)
             if not usable:
@@ -304,96 +376,106 @@ class PcService:
         resolved = resolve(session.programs, words)
         if isinstance(resolved, ActionError):
             return resolved.message
-        return await self._launch(device, job_id, request.message_id, resolved)
+        return await self._launch(binding, job_id, request.message_id, resolved)
 
-    async def _launch(
+    async def _launch(  # noqa: PLR0911
         self,
-        device: store.Device,
+        binding: store.Binding,
         job_id: str,
         origin_msg_id: str,
         resolved: ResolvedAction,
     ) -> str:
         """写任务、下发、按客户端应答组织回复。"""
         program, action = resolved.program, resolved.action
+        device = binding.device
         new_job = store.NewJob(
             job_id,
             device.id,
+            binding.id,
             program.name,
             program.title,
             action.name,
             resolved.params,
             origin_msg_id,
         )
-        try:
-            if not await store.create_job(self._pool, new_job):
-                return ""
-        except asyncpg.ForeignKeyViolationError:
-            # 解析参数期间设备被解绑了
-            return f"{device.name} 已经解绑"
+        created = await store.create_job(self._pool, new_job)
+        if created is store.JobCreation.DUPLICATE:
+            return ""
+        if created is store.JobCreation.REVOKED:
+            return _revoked(device)
         message = Run(
             job_id=job_id,
             program=program.name,
             action=action.name,
             params=resolved.params,
             expires_at=time.time() + RUN_TTL_SECONDS,
+            source=_source(binding.identity),
         )
         try:
-            result = await self._link.run(device.id, message)
+            result = await self._link.run(binding, message)
         except DeviceOffline:
             # 肯定没发出：直接结掉，不让对账时再报一次“没有记录”
             await store.reject_job(self._pool, device.id, job_id, "电脑不在线")
             return self._offline(device)
         except DeviceTimeout:
             return f"{device.name} 没有回应 稍后发 /pc 看结果"
+        except BindingRevoked:
+            return f"{_revoked(device)} 刚才的程序可能已经启动"
         if not result.accepted:
+            if result.code == BUSY_CODE:
+                return _other_job(device)
             return result.message or f"{device.name} 没有接受这个任务"
         text = f"{device.name} 开始 {program.title} 完事叫你"
         return f"{text}\n{result.message}" if result.message else text
 
-    async def _stop(self, owner: Owner, name: str | None) -> str:  # noqa: PLR0911
-        devices = await store.list_devices(self._pool, owner)
-        if not devices:
+    async def _stop(  # noqa: C901, PLR0911
+        self, identity: Identity, name: str | None
+    ) -> str:
+        bindings = await store.list_bindings(self._pool, identity)
+        if not bindings:
             return NOT_BOUND
-        jobs = {
-            device_id: job
-            for device_id, job in (await self._latest(owner)).items()
-            if not job.state.is_terminal
-        }
         if name is not None:
-            found = _find_device(devices, name)
+            found = _find(bindings, name)
             if isinstance(found, ActionError):
                 return found.message
-            device = found
-        else:
-            busy = [device for device in devices if device.id in jobs]
-            if not busy:
-                return NO_JOB
-            if len(busy) > 1:
-                names = " ".join(device.name for device in busy)
-                return f"你有 {len(busy)} 台电脑在跑任务 {names} 在指令后面加 @电脑名"
-            device = busy[0]
-        job = jobs.get(device.id)
-        if job is None:
+            bindings = [found]
+        # 能停的任务只从本身份的记录里挑
+        jobs = {
+            binding_id: job
+            for binding_id, job in (await self._latest(identity)).items()
+            if not job.state.is_terminal
+        }
+        busy = [binding for binding in bindings if binding.id in jobs]
+        if not busy:
+            for binding in bindings:
+                if await self._busy_elsewhere(binding):
+                    return NOT_YOUR_JOB
             return NO_JOB
+        if len(busy) > 1:
+            names = " ".join(binding.device.name for binding in busy)
+            return f"你有 {len(busy)} 台电脑在跑任务 {names} 在指令后面加 @电脑名"
+        [binding] = busy
+        device, job = binding.device, jobs[binding.id]
         try:
-            await self._link.stop(device.id, job.id)
+            await self._link.stop(binding, job.id)
         except DeviceOffline:
             return self._offline(device)
         except DeviceTimeout:
             return f"{device.name} 没有回应 稍后发 /pc 看结果"
+        except BindingRevoked:
+            return _revoked(device)
         return f"已让 {device.name} 停止 {job.title}"
 
     async def _shot(  # noqa: PLR0911
         self, request: PcRequest, name: str | None
     ) -> str | bytes:
         """成功返回图片，否则返回给用户的一句话（重复消息是空串）。"""
-        key = (request.owner.bot_id, request.message_id)
-        if key in self._recent_shots:
+        if self._seen(request):
             return ""
-        self._recent_shots.append(key)
-        device = await self._pick(request.owner, name)
-        if isinstance(device, ActionError):
-            return device.message
+        binding = await self._pick(request.identity, name)
+        if isinstance(binding, ActionError):
+            return binding.message
+        device = binding.device
         session = self._link.session(device.id)
         if session is None:
             return self._offline(device)
@@ -402,56 +484,75 @@ class PcService:
         message = Shot(
             request_id=secrets.token_urlsafe(16),
             expires_at=time.time() + SHOT_TIMEOUT_SECONDS,
+            source=_source(binding.identity),
         )
         try:
-            return await self._link.shot(device.id, message)
+            return await self._link.shot(binding, message)
         except DeviceOffline:
             return self._offline(device)
         except DeviceTimeout:
             return f"{device.name} 没有回应 截图没拿到 稍后再试"
         except ShotBusy:
-            return f"{device.name} 上一张截图还没传完 稍等一下"
+            return f"{device.name} 正在截图 稍等一下"
+        except BindingRevoked:
+            return _revoked(device)
         except ShotFailed as error:
             return f"{device.name} 截图失败 {error.message}".rstrip()
 
-    async def _unbind(self, owner: Owner, name: str | None) -> str:
+    async def _unbind(self, identity: Identity, name: str | None) -> str:
         if name is None:
             return "要写电脑名 /pc unbind <电脑名>"
-        devices = await store.list_devices(self._pool, owner)
-        if not devices:
-            return NOT_BOUND
-        found = _find_device(devices, name)
+        found = _find(await store.list_bindings(self._pool, identity), name)
         if isinstance(found, ActionError):
-            return found.message
-        job = (await self._latest(owner)).get(found.id)
-        deleted = await store.delete_device(self._pool, owner, found.name)
-        if deleted is None:
-            return f"{found.name} 已经解绑"
-        await self._link.drop(deleted.id, unbound=True)
-        text = f"{deleted.name} 已解绑"
-        if job is not None and not job.state.is_terminal:
-            text += "\n正在跑的程序不会停 但不会再回报"
-        return text
-
-    async def _help(self, owner: Owner, word: str, name: str | None) -> str:
-        devices = await store.list_devices(self._pool, owner)
-        if not devices:
-            return NOT_BOUND
-        if name is not None:
-            found = _find_device(devices, name)
+            if await self._link.cancel_pending(identity, name):
+                return CANCELLED
+            # 确认可能刚好在写库，取消不掉；写完后按正常解绑处理
+            found = _find(await store.list_bindings(self._pool, identity), name)
             if isinstance(found, ActionError):
                 return found.message
-            devices = [found]
+        return await self._remove(found)
+
+    async def _remove(self, binding: store.Binding) -> str:
+        device, identity = binding.device, binding.identity
+        job = (await self._latest(identity)).get(binding.id)
+        try:
+            deleted = await self._link.unbind(binding)
+        except (
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            OSError,
+            asyncio.TimeoutError,
+        ) as error:
+            logger.error("解绑失败: %s", type(error).__name__)  # noqa: TRY400
+            return f"{device.name} 解绑没有成功 稍后再试 发 /pc 确认"
+        if not deleted:
+            return _revoked(device)
+        text = f"{device.name} 已解绑"
+        if job is not None and not job.state.is_terminal:
+            text += "\n正在跑的程序不会停 但不会再回报"
+        if identity.kind is BindingKind.GROUP:
+            text += "\n只解除了你在这个群的绑定"
+        return text
+
+    async def _help(self, identity: Identity, word: str, name: str | None) -> str:
+        bindings = await store.list_bindings(self._pool, identity)
+        if not bindings:
+            return NOT_BOUND
+        if name is not None:
+            found = _find(bindings, name)
+            if isinstance(found, ActionError):
+                return found.message
+            bindings = [found]
         lines: list[str] = []
         online = False
-        for device in devices:
-            session = self._link.session(device.id)
+        for binding in bindings:
+            session = self._link.session(binding.device.id)
             if session is None:
                 continue
             online = True
             program = find_program(session.programs, word)
             if program is not None:
-                lines.extend(_usage(program, device.name))
+                lines.extend(_usage(program, binding.device.name))
         if lines:
             return "\n".join(lines)
         if not online:
@@ -460,28 +561,35 @@ class PcService:
 
     # ── 公共 ──────────────────────────────────────────────
 
-    async def _latest(self, owner: Owner) -> dict[int, store.Job]:
-        jobs = await store.latest_jobs(self._pool, owner)
-        return {job.device_id: job for job in jobs}
+    async def _latest(self, identity: Identity) -> dict[int, store.Job]:
+        """本身份发起的任务，按绑定号。"""
+        jobs = await store.latest_jobs(self._pool, identity)
+        return {job.binding_id: job for job in jobs}
 
-    async def _pick(self, owner: Owner, name: str | None) -> store.Device | ActionError:
+    async def _busy_elsewhere(self, binding: store.Binding) -> bool:
+        running = await store.running_binding(self._pool, binding.device.id)
+        return running is not None and running != binding.id
+
+    async def _pick(
+        self, identity: Identity, name: str | None
+    ) -> store.Binding | ActionError:
         """指定了就用指定的；只绑一台用它；多台只有一台在线用那台。"""
-        devices = await store.list_devices(self._pool, owner)
-        if not devices:
+        bindings = await store.list_bindings(self._pool, identity)
+        if not bindings:
             return ActionError(NOT_BOUND)
         if name is not None:
-            return _find_device(devices, name)
-        if len(devices) == 1:
-            return devices[0]
-        online = [d for d in devices if self._link.session(d.id) is not None]
+            return _find(bindings, name)
+        if len(bindings) == 1:
+            return bindings[0]
+        online = [b for b in bindings if self._link.session(b.device.id) is not None]
         if len(online) == 1:
             return online[0]
         if online:
-            names = " ".join(device.name for device in online)
+            names = " ".join(b.device.name for b in online)
             return ActionError(
                 f"你有 {len(online)} 台电脑在线 {names} 在指令后面加 @电脑名"
             )
-        return ActionError("\n".join(self._offline(device) for device in devices))
+        return ActionError("\n".join(self._offline(b.device) for b in bindings))
 
     def _offline(self, device: store.Device) -> str:
         return f"{device.name} 不在线{self._last_seen(device)} 开机联网后再发一次"

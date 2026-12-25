@@ -16,10 +16,11 @@ from nonebot.adapters.qq.exception import ActionFailed, AuditException
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat.commands import parse_command
 from qq_bot.chat.usage import format_usage, memory_stats_line
-from qq_bot.pc.binding import Owner
+from qq_bot.pc.binding import Identity
 from qq_bot.pc.runtime import pc_runtime
 from qq_bot.pc.service import PcRequest
 from qq_bot.platform.qqbot.incoming import from_event as qq_from_event
+from qq_bot.platform.qqbot.sampling import skip_sampling
 from qq_bot.services.client_factory import default_model_name
 from qq_bot.services.config import AiChatConfig
 from qq_bot.services.session_store import get_session_model, set_session_model
@@ -39,7 +40,7 @@ HELP_TEXT = """能用这些指令
 /balance 查看 DeepSeek 余额
 /model [模型名] 查看或切换模型
 /whoami 查看机器人记录的你的信息
-/pc 操作自己绑定的电脑（仅私聊）
+/pc 操作自己绑定的电脑
 /reboot 重启机器人（仅管理员）"""
 
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
@@ -127,11 +128,16 @@ async def _reset(event: Any, reply: QQReply, repo: Any, args: str = "") -> None:
 
 async def _pc(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
     """电脑操作指令；逻辑在 ``qq_bot.pc.service``。"""
+    # /pc 的回复不进 @ 回放样本
+    with skip_sampling():
+        await _pc_reply(event, reply, args, bot_id)
+
+
+async def _pc_reply(event: Any, reply: QQReply, args: str, bot_id: str) -> None:
     incoming = qq_from_event(event, reply=cast("ReplyTarget", reply))
     result = await pc_runtime.handle(
         PcRequest(
-            owner=Owner(bot_id, incoming.user_key),
-            is_group=incoming.group_key is not None,
+            identity=Identity(bot_id, incoming.group_key or "", incoming.user_key),
             message_id=incoming.message_id,
             args=args,
         )
@@ -158,7 +164,8 @@ async def _send_screenshot(reply: QQReply, result: PcReply) -> None:
     if result.image is None:
         return
     try:
-        await reply.image(result.image, "screenshot.jpg")
+        # 被动回复触发它的那条消息；发不出去也不改走主动
+        await reply.image(result.image, "screenshot.jpg", passive=True)
     except AuditException:
         return  # 进审核了，算发出
     except asyncio.TimeoutError:
@@ -294,9 +301,7 @@ async def _model(event: Any, reply: QQReply, arg: str) -> None:
     if arg in ("", "list"):
         current = get_session_model(session_id, default_model_name())
         lines = ["可用模型："]
-        lines.extend(
-            f"  {name}{' ←当前' if name == current else ''}" for name in names
-        )
+        lines.extend(f"  {name}{' ←当前' if name == current else ''}" for name in names)
         lines.append("输入 /model <模型名> 切换")
         await reply.passive("\n".join(lines))
         return

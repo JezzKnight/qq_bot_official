@@ -14,7 +14,11 @@ from nonebot.adapters.qq.models.qq import (
     PostGroupMessagesReturn,
 )
 
-from qq_bot.platform.qqbot.sampling import AtReplaySampler, recording_replies
+from qq_bot.platform.qqbot.sampling import (
+    AtReplaySampler,
+    recording_replies,
+    skip_sampling,
+)
 
 
 def group_event(message_id, *, group="g", text="hello", at=False, bot=False, **kwargs):
@@ -163,3 +167,22 @@ def test_unwritable_sample_folder_still_observes_the_message(tmp_path):
     sampler = AtReplaySampler(unavailable, full_group_messages=True)
     assert sampler.receive("bot", group_event("trigger", at=True)) is None
     assert unavailable.is_file()
+
+
+def test_pc_messages_and_replies_are_not_sampled(tmp_path):
+    sampler = AtReplaySampler(tmp_path, full_group_messages=True)
+    for message_id, text, at in (
+        ("pc1", "/pc bind K7M4-QX2P", True),
+        ("pc2", " /PC shot", False),
+    ):
+        assert sampler.receive("bot", group_event(message_id, text=text, at=at)) is None
+    with skip_sampling():
+        sampler.sent(
+            "bot",
+            {"group_openid": "g", "content": "你的标识 abc123"},
+            PostGroupMessagesReturn(id="reply", timestamp=None),
+        )
+    sample = sampler.receive("bot", group_event("trigger", at=True, text="ask"))
+    assert sample is not None
+    assert load_sample(sample)["history"] == []
+    assert list(tmp_path.iterdir()) == [sample.path]

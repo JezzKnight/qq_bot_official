@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import pytest
 from nonebot.adapters.qq.exception import ActionFailed
 from nonebot.drivers import Response
 
@@ -54,6 +55,39 @@ async def test_image_content_violation_sends_notice_once() -> None:
     assert bot.image_attempts == 1
     texts = [seg.data.get("text") for seg in bot.sent if seg.type == "text"]
     assert texts == [normalize_typing(CONTENT_VIOLATION_NOTICE)]
+
+
+class _RecordingBot:
+    def __init__(self, failure: Exception | None = None) -> None:
+        self.failure = failure
+        self.calls: list[tuple[str, str]] = []
+
+    async def send(self, _event: Any, seg: Any) -> None:
+        self.calls.append(("passive", seg.type))
+        if seg.type != "text" and self.failure is not None:
+            raise self.failure
+
+    async def send_to_group(self, *, message: Any, **_: Any) -> None:
+        self.calls.append(("active", message.type))
+
+
+async def test_passive_image_replies_to_the_triggering_message() -> None:
+    bot = _RecordingBot()
+    assert await QQReply(bot, FakeEvent()).image(b"x", "a.jpg", passive=True)
+    assert [api for api, _ in bot.calls] == ["passive"]
+
+
+@pytest.mark.parametrize("code", [40034006, 40034005])
+async def test_failed_passive_image_never_goes_active(code) -> None:
+    body = json.dumps({"code": code, "message": "x"})
+    bot = _RecordingBot(ActionFailed(Response(400, content=body)))
+    reply = QQReply(bot, FakeEvent())
+    if code == 40034006:
+        assert await reply.image(b"x", "a.jpg", passive=True) is False
+    else:
+        with pytest.raises(ActionFailed):
+            await reply.image(b"x", "a.jpg", passive=True)
+    assert {api for api, _ in bot.calls} == {"passive"}
 
 
 def test_normalize_typing_uses_space_for_chinese_comma() -> None:

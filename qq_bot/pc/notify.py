@@ -1,8 +1,9 @@
 """结果投递与补报。
 
-55 分钟内被动回复原消息，之后发主动消息；都不成功记为 ``failed``，由
-``/pc`` 指令带出。同一个任务按任务号互斥：连接服务的回调和启动后的补投
-可能同时处理它。
+发起任务的是哪个身份就发回哪个会话（群或私聊）。55 分钟内被动回复原消息，
+之后发主动消息；都不成功记为 ``failed``，由同一身份的 ``/pc`` 指令带出。
+同一个任务按任务号互斥：连接服务的回调和启动后的补投可能同时处理它。
+每次发送前重新确认绑定还在（解绑会级联删掉任务记录）。
 
 主动投递的结果优先发 Markdown，接口明确拒绝时同一方式改发纯文本。
 """
@@ -27,15 +28,17 @@ from nonebot.adapters.qq.exception import (
 )
 
 from qq_bot.pc import store
-from qq_bot.pc.protocol import JobState
+from qq_bot.pc.link import BindOutcome
+from qq_bot.pc.protocol import BindingKind, JobState
 from qq_bot.platform.qqbot.reply import normalize_typing
+from qq_bot.platform.qqbot.sampling import skip_sampling
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     import asyncpg
 
-    from qq_bot.pc.binding import BindTicket, Owner
+    from qq_bot.pc.binding import Identity, PairTicket
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,10 @@ _HEADLINES = {
 # 只有这几种结局的用时有意义
 TIMED_STATES = frozenset({JobState.SUCCEEDED, JobState.TIMED_OUT, JobState.STOPPED})
 
+_DECLINED = "电脑上没有同意 这次绑定作废"
+_EXPIRED = "没等到确认 这次绑定作废"
+_REFUSED = "这次绑定没有成功 在电脑上重新取一个配对码再试"
+
 
 # 客户端传来的文字不能被当成 Markdown、链接或提及。平台没有说明反斜杠转义
 # 是否有效，这里直接换成全角字符（与半角的码位差固定）
@@ -87,6 +94,14 @@ class SendBot(Protocol):
         msg_seq: int | None = None,
     ) -> object: ...
 
+    async def send_to_group(
+        self,
+        group_openid: str,
+        message: MessageSegment,
+        msg_id: str | None = None,
+        msg_seq: int | None = None,
+    ) -> object: ...
+
 
 class _Outcome(Enum):
     SENT = "sent"
@@ -95,6 +110,7 @@ class _Outcome(Enum):
     USE_ACTIVE = "use_active"
     RETRY = "retry"
     REFUSED = "refused"  # 接口明确拒绝，消息确定没发出
+    REVOKED = "revoked"  # 绑定已经解除，不再发送
 
 
 _FINAL = {
@@ -102,6 +118,7 @@ _FINAL = {
     _Outcome.FAILED: store.NotifyState.FAILED,
     _Outcome.PENDING: store.NotifyState.PENDING,
     _Outcome.REFUSED: store.NotifyState.FAILED,
+    _Outcome.REVOKED: store.NotifyState.NONE,
 }
 
 
@@ -139,7 +156,7 @@ def _inert(line: str) -> str:
     return _ORDERED_MARK.sub("\\1\uff0e", line)
 
 
-def result_markdown(job: store.Job) -> str:
+def result_markdown(job: store.Job, prefix: str = "") -> str:
     """加粗的标题行，摘要每行一个列表项（单个换行会被 Markdown 合并）。"""
     title = _headline(job, _inert(job.device_name), _inert(job.title))
     items = [
@@ -147,7 +164,7 @@ def result_markdown(job: store.Job) -> str:
         for line in map(_inert, normalize_typing(job.summary).splitlines())
         if line
     ]
-    head = f"**{title}**"
+    head = f"**{prefix}{title}**"
     return "\n".join([head, "", *items]) if items else head
 
 
@@ -195,7 +212,7 @@ class Notifier:
         if lock is None:
             lock = self._locks[job.id] = asyncio.Lock()
         async with lock:
-            # 以库里的最新记录为准：可能刚被另一路投递过，或设备已解绑
+            # 以库里的最新记录为准：可能刚被另一路投递过，或已经解绑
             current = await store.get_job(self._pool, job.id)
             if current is None:
                 return store.NotifyState.NONE
@@ -205,15 +222,8 @@ class Notifier:
             if self._clock() - finished > STALE_AFTER:
                 state = store.NotifyState.FAILED
             else:
-                state = await self._send(
-                    current.owner,
-                    result_text(current),
-                    markdown=result_markdown(current),
-                    origin_msg_id=current.origin_msg_id,
-                    msg_seq=RESULT_MSG_SEQ,
-                    passive_until=current.created_at + PASSIVE_WINDOW,
-                )
-            if state is not store.NotifyState.PENDING:
+                state = await self._send_result(current)
+            if state not in (store.NotifyState.PENDING, store.NotifyState.NONE):
                 await store.set_notify_state(self._pool, current.id, state)
             return state
 
@@ -228,72 +238,93 @@ class Notifier:
         except Exception as error:  # noqa: BLE001 —— 一条失败不影响其余
             logger.error("补投任务结果失败: %s", type(error).__name__)  # noqa: TRY400
 
-    async def device_bound(self, device: store.Device, ticket: BindTicket) -> None:
-        """主动告知绑定成功。只发这一次，发不出去只记日志。"""
-        text = (
-            f"{device.name} 绑定好了 标识 {device.owner.user_openid[-6:]} "
-            "发 /pc 看看能用什么"
+    async def bind_settled(
+        self, ticket: PairTicket, device_name: str, outcome: BindOutcome
+    ) -> None:
+        """告知绑定结局：只回复原消息，发不出去只记日志。"""
+        identity = ticket.identity
+        text = {
+            BindOutcome.BOUND: (
+                f"{device_name} 绑定好了 标识 {identity.tail} 发 /pc 看看能用什么"
+            ),
+            BindOutcome.DECLINED: _DECLINED,
+            BindOutcome.EXPIRED: _EXPIRED,
+            BindOutcome.REFUSED: _REFUSED,
+        }[outcome]
+        message = MessageSegment.text(normalize_typing(text))
+        result = await self._attempt(
+            identity, message, ticket.origin_msg_id, BOUND_MSG_SEQ
         )
-        state = await self._send(
-            device.owner,
-            text,
-            origin_msg_id=ticket.origin_msg_id,
-            msg_seq=BOUND_MSG_SEQ,
-            passive_until=self._clock() + PASSIVE_WINDOW,
-        )
-        if state is not store.NotifyState.SENT:
-            logger.warning("设备 %d 的绑定成功提示没有发出", device.id)
+        if result is not _Outcome.SENT:
+            logger.warning("绑定结果提示没有发出: %s", result.value)
 
-    async def _send(  # noqa: PLR0913
-        self,
-        owner: Owner,
-        text: str,
-        *,
-        origin_msg_id: str,
-        msg_seq: int,
-        passive_until: datetime,
-        markdown: str | None = None,
-    ) -> store.NotifyState:
+    async def _send_result(self, job: store.Job) -> store.NotifyState:
+        async def alive() -> bool:
+            return await store.get_job(self._pool, job.id) is not None
+
+        identity = job.identity
+        text = result_text(job)
+        passive = [
+            MessageSegment.markdown(result_markdown(job)),
+            MessageSegment.text(normalize_typing(text)),
+        ]
+        active = passive
+        if identity.kind is BindingKind.GROUP:
+            # 群主动消息看不出在回复谁，标题行前加发起人的尾号
+            prefix = f"标识 {_inert(identity.tail)} "
+            active = [
+                MessageSegment.markdown(result_markdown(job, prefix)),
+                MessageSegment.text(normalize_typing(f"标识 {identity.tail} {text}")),
+            ]
         # 按优先级排列；被拒绝的格式从列表里去掉，改走主动时不再尝试
-        forms: list[MessageSegment] = [MessageSegment.text(normalize_typing(text))]
-        if markdown is not None:
-            forms.insert(0, MessageSegment.markdown(markdown))
-        if self._clock() < passive_until:
-            outcome = await self._attempt_forms(owner, forms, origin_msg_id, msg_seq)
+        forms = list(zip(passive, active, strict=True))
+        if self._clock() < job.created_at + PASSIVE_WINDOW:
+            outcome = await self._attempt_forms(
+                identity, forms, job.origin_msg_id, RESULT_MSG_SEQ, alive
+            )
             if outcome is not _Outcome.USE_ACTIVE:
                 return _FINAL[outcome]
-        return _FINAL[await self._attempt_forms(owner, forms, None, None)]
+        return _FINAL[await self._attempt_forms(identity, forms, None, None, alive)]
 
     async def _attempt_forms(
         self,
-        owner: Owner,
-        forms: list[MessageSegment],
+        identity: Identity,
+        forms: list[tuple[MessageSegment, MessageSegment]],
         msg_id: str | None,
         msg_seq: int | None,
+        alive: Callable[[], Awaitable[bool]],
     ) -> _Outcome:
-        outcome = await self._attempt(owner, forms[0], msg_id, msg_seq)
+        """``forms`` 每项是同一格式的（被动版，主动版）。"""
+        side = 1 if msg_id is None else 0
+        outcome = await self._attempt(identity, forms[0][side], msg_id, msg_seq, alive)
         if outcome is _Outcome.REFUSED and len(forms) > 1:
             logger.warning("电脑结果的 Markdown 被拒 改发纯文本")
             del forms[0]
-            outcome = await self._attempt(owner, forms[0], msg_id, msg_seq)
+            outcome = await self._attempt(
+                identity, forms[0][side], msg_id, msg_seq, alive
+            )
         return outcome
 
     async def _attempt(
         self,
-        owner: Owner,
+        identity: Identity,
         message: MessageSegment,
         msg_id: str | None,
         msg_seq: int | None,
+        alive: Callable[[], Awaitable[bool]] | None = None,
     ) -> _Outcome:
         """按一种方式发送（``msg_id`` 为 None 即主动消息），含重试。"""
         passive = msg_id is not None
         for delay in (0.0, *RETRY_DELAYS):
             if delay:
                 await self._sleep(delay)
-            bot = self._bots(owner.bot_id)
+            # 与发送之间不能再有别的等待：重试间隔里可能已经解绑
+            if alive is not None and not await alive():
+                return _Outcome.REVOKED
+            bot = self._bots(identity.bot_id)
             if bot is None:
                 return _Outcome.PENDING
-            outcome = await self._once(bot, owner, message, msg_id, msg_seq, passive)
+            outcome = await self._once(bot, identity, message, msg_id, msg_seq, passive)
             if outcome is not _Outcome.RETRY:
                 return outcome
         return _Outcome.FAILED
@@ -301,22 +332,29 @@ class Notifier:
     async def _once(  # noqa: PLR0913, PLR0917
         self,
         bot: SendBot,
-        owner: Owner,
+        identity: Identity,
         message: MessageSegment,
         msg_id: str | None,
         msg_seq: int | None,
         passive: bool,  # noqa: FBT001
     ) -> _Outcome:
-        try:
-            await asyncio.wait_for(
-                bot.send_to_c2c(
-                    openid=owner.user_openid,
-                    message=message,
-                    msg_id=msg_id,
-                    msg_seq=msg_seq,
-                ),
-                SEND_TIMEOUT,
+        if identity.kind is BindingKind.GROUP:
+            send = bot.send_to_group(
+                group_openid=identity.group_openid,
+                message=message,
+                msg_id=msg_id,
+                msg_seq=msg_seq,
             )
+        else:
+            send = bot.send_to_c2c(
+                openid=identity.openid,
+                message=message,
+                msg_id=msg_id,
+                msg_seq=msg_seq,
+            )
+        try:
+            with skip_sampling():
+                await asyncio.wait_for(send, SEND_TIMEOUT)
         except AuditException:
             return _Outcome.SENT
         except ActionFailed as error:

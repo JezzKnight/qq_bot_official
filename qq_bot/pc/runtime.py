@@ -12,12 +12,11 @@ from typing import TYPE_CHECKING
 from nonebot import get_bots
 from nonebot.adapters.qq import Bot
 
-from qq_bot.pc.binding import BindingCodes
 from qq_bot.pc.cert import ensure_identity
 from qq_bot.pc.config import load_pc_config
 from qq_bot.pc.link import PcLink
 from qq_bot.pc.notify import Notifier
-from qq_bot.pc.service import PRIVATE_ONLY, PcReply, PcService
+from qq_bot.pc.service import PcReply, PcService
 from qq_bot.services.memory_writing import get_memory
 
 if TYPE_CHECKING:
@@ -26,8 +25,9 @@ if TYPE_CHECKING:
     import asyncpg
 
     from qq_bot.pc import store
-    from qq_bot.pc.binding import BindTicket
+    from qq_bot.pc.binding import PairTicket
     from qq_bot.pc.config import PcConfig
+    from qq_bot.pc.link import BindOutcome
     from qq_bot.pc.notify import SendBot
     from qq_bot.pc.service import PcRequest
 
@@ -55,8 +55,10 @@ class _Events:
     async def job_finished(self, job: store.Job) -> None:
         await self._notifier.deliver(job)
 
-    async def device_bound(self, device: store.Device, ticket: BindTicket) -> None:
-        await self._notifier.device_bound(device, ticket)
+    async def bind_settled(
+        self, ticket: PairTicket, device_name: str, outcome: BindOutcome
+    ) -> None:
+        await self._notifier.bind_settled(ticket, device_name, outcome)
 
 
 class PcRuntime:
@@ -108,9 +110,8 @@ class PcRuntime:
                 logger.error("电脑连接服务没有启动: 数据库不可用")
                 return
             identity = ensure_identity(config.data_dir)
-            codes = BindingCodes()
             notifier = Notifier(pool, self._get_bot)
-            link = PcLink(config, identity, pool, codes, _Events(notifier))
+            link = PcLink(config, identity, pool, _Events(notifier))
             try:
                 await link.start()
             except BaseException:
@@ -123,13 +124,7 @@ class PcRuntime:
         self._retry = False
         self.link = link
         self._notifier = notifier
-        self._service = PcService(
-            pool,
-            link,
-            codes,
-            public_address=config.public_address,
-            fingerprint=identity.fingerprint,
-        )
+        self._service = PcService(pool, link)
 
     async def close(self) -> None:
         self._closing = True
@@ -148,10 +143,9 @@ class PcRuntime:
                 await link.close()
 
     async def handle(self, request: PcRequest) -> PcReply:
-        if not request.is_group:
-            await self._retry_start()
+        await self._retry_start()
         if self._service is None:
-            return PcReply(PRIVATE_ONLY if request.is_group else self._unavailable)
+            return PcReply(self._unavailable)
         return await self._service.handle(request)
 
     async def confirm(self, reply: PcReply) -> None:

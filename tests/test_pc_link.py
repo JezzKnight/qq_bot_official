@@ -30,6 +30,7 @@ from qq_bot.pc.link import (
     ClaimStatus,
     DeviceOffline,
     DeviceTimeout,
+    ForeignJob,
     LinkLimits,
     PcLink,
     ShotBusy,
@@ -603,8 +604,9 @@ async def test_dead_connection_does_not_replace_live_one(
         release.set()
         await asyncio.sleep(0.2)
 
-        await server.link.stop(binding, "x")
-        assert await _recv(live) == Stop(job_id="x", source=_source(binding))
+        job_id = await _job(db, binding, "live")
+        await server.link.stop(binding, job_id)
+        assert await _recv(live) == Stop(job_id=job_id, source=_source(binding))
         await live.close()
 
 
@@ -627,7 +629,7 @@ async def test_recheck_closes_only_unstarted_older_jobs(db, tmp_path) -> None:
     # 刚创建就断线重连：对账的宽限会放过它
     unsent = await _job(db, binding, "m1")
     started = await _job(db, binding, "m2")
-    async with _serving(db, tmp_path, _limits(recheck_delay=0.5)) as server:
+    async with _serving(db, tmp_path, _limits(recheck_delay=2.0)) as server:
         ws = await _online(server, pc)
         assert server.events.finished == []
         later = await _job(db, binding, "m3")
@@ -1186,8 +1188,9 @@ async def test_b1_full_flow(db, tmp_path, identity) -> None:
         await _eventually(lambda: server.events.outcomes == [BindOutcome.BOUND])
         assert server.events.settled[0][:2] == (ticket, "台式机")
 
-        await server.link.stop(binding, "x")
-        assert await _recv(ws) == Stop(job_id="x", source=_source(binding))
+        job_id = await _job(db, binding, "b1")
+        await server.link.stop(binding, job_id)
+        assert await _recv(ws) == Stop(job_id=job_id, source=_source(binding))
         await ws.close()
 
 
@@ -1396,8 +1399,9 @@ async def test_b9_many_identities_on_one_computer(db, tmp_path) -> None:
                 with pytest.raises(BindingRevoked):
                     await server.link.stop(binding, "x")
             else:
-                await server.link.stop(binding, "x")
-                assert await _recv(ws) == Stop(job_id="x", source=_source(binding))
+                job_id = await _job(db, binding, f"b9-{index}")
+                await server.link.stop(binding, job_id)
+                assert await _recv(ws) == Stop(job_id=job_id, source=_source(binding))
         await ws.close()
 
 
@@ -1427,6 +1431,9 @@ async def test_b10_conditions_checked_at_claim_and_confirm(
         # 收到码时就能发现的直接回原因，不进入待确认
         claim = await server.link.claim(await _code(ws), _ticket(ALICE))
         assert (claim.status, claim.device_name) == (status, "台式机")
+        refused = await _expect(ws, PairRefused)
+        assert refused.message.startswith("配对码已用掉 ")
+        assert refused.retry_after == 0
         await _silent(ws)
         assert len(server.events.settled) == 1
         await ws.close()
@@ -1438,6 +1445,11 @@ async def test_b10_already_bound_and_deleted_device(db, tmp_path) -> None:
         ws = await _online(server, pc)
         claim = await server.link.claim(await _code(ws), _ticket(ALICE))
         assert claim.status is ClaimStatus.ALREADY_BOUND
+        refused = await _expect(ws, PairRefused)
+        assert (refused.message, refused.retry_after) == (
+            "配对码已用掉 已经绑过了",
+            0,
+        )
 
         pending = await _pending(server, ws, BOB)
         await db.execute("DELETE FROM pc_devices")
@@ -1608,8 +1620,9 @@ async def test_g1_only_the_current_identity_is_removed(db, tmp_path) -> None:
             None,
             ALICE_G2.group_tail,
         ]
-        for owner in (ALICE, ALICE_G2):
-            await server.link.stop(await _binding(db, owner, pc), "x")
+        for index, owner in enumerate((ALICE, ALICE_G2)):
+            binding = await _binding(db, owner, pc)
+            await server.link.stop(binding, await _job(db, binding, f"g1-{index}"))
             assert isinstance(await _recv(ws), Stop)
         # 重复解绑没有副作用
         assert not await server.link.unbind(target)
@@ -1639,6 +1652,42 @@ async def test_g6_removal_while_waiting_for_run_result(db, tmp_path, entry) -> N
         await _send(ws, JobUpdate(job=_report(job_id, 1, JobState.SUCCEEDED)))
         assert await _recv(ws) == JobAck(job_id=job_id, seq=1)
         assert server.events.finished == []
+        await ws.close()
+
+
+async def test_a14_other_identity_job_cannot_be_stopped(db, tmp_path) -> None:
+    pc = await _device(db, ALICE_G1, ALICE_G2)
+    mine = await _binding(db, ALICE_G1, pc)
+    other = await _binding(db, ALICE_G2, pc)
+    job_id = await _job(db, mine, "m1")
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, pc, jobs=[_report(job_id, 1, JobState.RUNNING)])
+        for target in (job_id, "no-such-job"):
+            with pytest.raises(ForeignJob):
+                await server.link.stop(other, target)
+        await _silent(ws)
+        await server.link.stop(mine, job_id)
+        assert await _recv(ws) == Stop(job_id=job_id, source=_source(mine))
+        await ws.close()
+
+
+async def test_busy_rejection_does_not_store_client_text(db, tmp_path) -> None:
+    pc, binding = await _owned(db)
+    job_id = await _job(db, binding, "m1")
+    async with _serving(db, tmp_path) as server:
+        ws = await _online(server, pc)
+        pending = asyncio.create_task(server.link.run(binding, _run(job_id, binding)))
+        await _recv(ws)
+        await _send(
+            ws,
+            RunResult(
+                job_id=job_id, accepted=False, code="busy", message="别人的任务名"
+            ),
+        )
+        await asyncio.wait_for(pending, TIMEOUT)
+        job = await store.get_job(db, job_id)
+        assert job is not None
+        assert job.summary == "正在执行其他任务"
         await ws.close()
 
 
@@ -1751,7 +1800,7 @@ async def test_g13_delete_failure_keeps_binding(
         if entry == "chat":
             with pytest.raises(OSError):
                 await server.link.unbind(binding)
-            await server.link.stop(binding, "x")
+            await server.link.stop(binding, await _job(db, binding, "g13"))
             assert isinstance(await _recv(ws), Stop)
         else:
             await _send(ws, Unbind(binding_id=binding.id))

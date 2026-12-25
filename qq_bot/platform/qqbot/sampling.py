@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from qq_bot.chat.commands import parse_command
 from qq_bot.platform.qqbot.incoming import is_group_trigger
 
 if TYPE_CHECKING:
@@ -157,6 +158,19 @@ class AtSample:
 _active_sample: ContextVar[AtSample | None] = ContextVar("qq_at_sample", default=None)
 
 
+_skipping: ContextVar[bool] = ContextVar("qq_at_sample_skip", default=False)
+
+
+@contextmanager
+def skip_sampling() -> Iterator[None]:
+    """这里面发出的群消息不进样本，也不进历史窗口。"""
+    token = _skipping.set(True)
+    try:
+        yield
+    finally:
+        _skipping.reset(token)
+
+
 @contextmanager
 def recording_replies(sample: AtSample | None) -> Iterator[None]:
     token = _active_sample.set(sample)
@@ -182,6 +196,9 @@ class AtReplaySampler:
 
     def receive(self, bot_id: str, event: GroupMessageCreateEvent) -> AtSample | None:
         if not event.group_openid or not event.id:
+            return None
+        # /pc 的消息带配对码和电脑操作，整条不留
+        if parse_command(event.get_message().extract_plain_text())[0] == "pc":
             return None
         group_key = (bot_id, event.group_openid)
         window = self._window(group_key)
@@ -217,7 +234,7 @@ class AtReplaySampler:
         self, bot_id: str, data: dict[str, Any], result: PostGroupMessagesReturn
     ) -> None:
         group_id = data.get("group_openid")
-        if not group_id:
+        if not group_id or _skipping.get():
             return
         group_key = (bot_id, group_id)
         message = _sent_message(bot_id, data, result)
