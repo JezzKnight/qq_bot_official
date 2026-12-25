@@ -152,7 +152,7 @@ class _Bot:
         self.texts: list[str] = []
 
     async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):  # noqa: ARG002
-        self.texts.append(message.data["text"])
+        self.texts.append(message.data["markdown"].content)
 
 
 async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> None:
@@ -211,7 +211,7 @@ async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> N
     finally:
         await asyncio.wait_for(runtime.close(), 30)
     assert len(bot.texts) == 1
-    assert bot.texts[0].startswith("台式机 示例任务 跑完了")
+    assert bot.texts[0].startswith("**台式机 示例任务 跑完了")
     job = await store.get_job(db, "j1")
     assert job is not None
     assert job.state is JobState.SUCCEEDED

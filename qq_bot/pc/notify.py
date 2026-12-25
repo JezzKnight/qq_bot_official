@@ -3,15 +3,19 @@
 55 分钟内被动回复原消息，之后发主动消息；都不成功记为 ``failed``，由
 ``/pc`` 指令带出。同一个任务按任务号互斥：连接服务的回调和启动后的补投
 可能同时处理它。
+
+主动投递的结果优先发 Markdown，接口明确拒绝时同一方式改发纯文本。
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import weakref
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Protocol
 
 from nonebot.adapters.qq import MessageSegment
@@ -63,6 +67,15 @@ _HEADLINES = {
 TIMED_STATES = frozenset({JobState.SUCCEEDED, JobState.TIMED_OUT, JobState.STOPPED})
 
 
+# 客户端传来的文字不能被当成 Markdown、链接或提及。平台没有说明反斜杠转义
+# 是否有效，这里直接换成全角字符（与半角的码位差固定）
+_TO_FULLWIDTH = 0xFEE0
+_INERT = {ord(mark): ord(mark) + _TO_FULLWIDTH for mark in "\\`*_~[]<>#|@&"}
+# 行首才有语法含义的标记
+_LEADING_MARK = {ord(mark): ord(mark) + _TO_FULLWIDTH for mark in "-+="}
+_ORDERED_MARK = re.compile(r"^(\d+)[.)](?=\s|$)")
+
+
 class SendBot(Protocol):
     """``nonebot.adapters.qq.Bot`` 中用到的部分。"""
 
@@ -81,12 +94,14 @@ class _Outcome(Enum):
     PENDING = "pending"  # 机器人没连接，等它连上
     USE_ACTIVE = "use_active"
     RETRY = "retry"
+    REFUSED = "refused"  # 接口明确拒绝，消息确定没发出
 
 
 _FINAL = {
     _Outcome.SENT: store.NotifyState.SENT,
     _Outcome.FAILED: store.NotifyState.FAILED,
     _Outcome.PENDING: store.NotifyState.PENDING,
+    _Outcome.REFUSED: store.NotifyState.FAILED,
 }
 
 
@@ -103,11 +118,37 @@ def format_duration(delta: timedelta) -> str:
     return f"{minutes} 分" if minutes else "不到 1 分钟"
 
 
-def result_text(job: store.Job) -> str:
-    text = f"{job.device_name} {job.title} {_HEADLINES.get(job.state, job.state.value)}"
+def _headline(job: store.Job, device_name: str, title: str) -> str:
+    text = f"{device_name} {title} {_HEADLINES.get(job.state, job.state.value)}"
     if job.state in TIMED_STATES and job.finished_at is not None:
         text += f" 用时 {format_duration(job.finished_at - job.created_at)}"
+    return text
+
+
+def result_text(job: store.Job) -> str:
+    text = _headline(job, job.device_name, job.title)
     return f"{text}\n{job.summary}" if job.summary else text
+
+
+def _inert(line: str) -> str:
+    """让一行外来文字在 Markdown 里只按字面显示。"""
+    # 合并空白：行首缩进会变成代码块，标题里的换行会截断加粗
+    line = " ".join(line.split()).translate(_INERT).replace("://", "\uff1a//")
+    if line.startswith(("-", "+", "=")):
+        line = line[0].translate(_LEADING_MARK) + line[1:]
+    return _ORDERED_MARK.sub("\\1\uff0e", line)
+
+
+def result_markdown(job: store.Job) -> str:
+    """加粗的标题行，摘要每行一个列表项（单个换行会被 Markdown 合并）。"""
+    title = _headline(job, _inert(job.device_name), _inert(job.title))
+    items = [
+        f"- {line}"
+        for line in map(_inert, normalize_typing(job.summary).splitlines())
+        if line
+    ]
+    head = f"**{title}**"
+    return "\n".join([head, "", *items]) if items else head
 
 
 def _classify(error: ActionFailed, *, passive: bool) -> _Outcome:
@@ -125,7 +166,9 @@ def _classify(error: ActionFailed, *, passive: bool) -> _Outcome:
         return _Outcome.USE_ACTIVE
     if codes & _RETRYABLE or isinstance(error, RateLimitException):
         return _Outcome.RETRY
-    # 包括用户拒收 40054013、无权限 40034105
+    # 包括用户拒收 40054013、无权限 40034105。5xx 说不准有没有发出
+    if HTTPStatus.BAD_REQUEST <= error.status_code < HTTPStatus.INTERNAL_SERVER_ERROR:
+        return _Outcome.REFUSED
     return _Outcome.FAILED
 
 
@@ -165,6 +208,7 @@ class Notifier:
                 state = await self._send(
                     current.owner,
                     result_text(current),
+                    markdown=result_markdown(current),
                     origin_msg_id=current.origin_msg_id,
                     msg_seq=RESULT_MSG_SEQ,
                     passive_until=current.created_at + PASSIVE_WINDOW,
@@ -200,7 +244,7 @@ class Notifier:
         if state is not store.NotifyState.SENT:
             logger.warning("设备 %d 的绑定成功提示没有发出", device.id)
 
-    async def _send(
+    async def _send(  # noqa: PLR0913
         self,
         owner: Owner,
         text: str,
@@ -208,13 +252,31 @@ class Notifier:
         origin_msg_id: str,
         msg_seq: int,
         passive_until: datetime,
+        markdown: str | None = None,
     ) -> store.NotifyState:
-        message = MessageSegment.text(normalize_typing(text))
+        # 按优先级排列；被拒绝的格式从列表里去掉，改走主动时不再尝试
+        forms: list[MessageSegment] = [MessageSegment.text(normalize_typing(text))]
+        if markdown is not None:
+            forms.insert(0, MessageSegment.markdown(markdown))
         if self._clock() < passive_until:
-            outcome = await self._attempt(owner, message, origin_msg_id, msg_seq)
+            outcome = await self._attempt_forms(owner, forms, origin_msg_id, msg_seq)
             if outcome is not _Outcome.USE_ACTIVE:
                 return _FINAL[outcome]
-        return _FINAL[await self._attempt(owner, message, None, None)]
+        return _FINAL[await self._attempt_forms(owner, forms, None, None)]
+
+    async def _attempt_forms(
+        self,
+        owner: Owner,
+        forms: list[MessageSegment],
+        msg_id: str | None,
+        msg_seq: int | None,
+    ) -> _Outcome:
+        outcome = await self._attempt(owner, forms[0], msg_id, msg_seq)
+        if outcome is _Outcome.REFUSED and len(forms) > 1:
+            logger.warning("电脑结果的 Markdown 被拒 改发纯文本")
+            del forms[0]
+            outcome = await self._attempt(owner, forms[0], msg_id, msg_seq)
+        return outcome
 
     async def _attempt(
         self,

@@ -1,8 +1,11 @@
 """结果投递：真实 PostgreSQL + 假机器人、假时钟。"""
 
+# ruff: noqa: RUF001 —— 断言里要写出替换后的全角字符
+
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -16,7 +19,7 @@ from nonebot.drivers import Response
 
 from qq_bot.pc import store
 from qq_bot.pc.binding import BindTicket, Owner, hash_secret
-from qq_bot.pc.notify import Notifier, utc_now
+from qq_bot.pc.notify import Notifier, result_markdown, utc_now
 from qq_bot.pc.protocol import JobReport, JobState
 
 ALICE = Owner("bot1", "alice-openid")
@@ -31,10 +34,17 @@ class _Bot:
     def __init__(self, *failures: Exception | None) -> None:
         # 依次消费；用完之后全部成功
         self.failures = list(failures)
+        self.types: list[str] = []
         self.sent: list[tuple[str, str, str | None, int | None]] = []
 
     async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):
-        self.sent.append((openid, message.data["text"], msg_id, msg_seq))
+        self.types.append(message.type)
+        text = (
+            message.data["markdown"].content
+            if message.type == "markdown"
+            else message.data["text"]
+        )
+        self.sent.append((openid, text, msg_id, msg_seq))
         await asyncio.sleep(0)
         failure = self.failures.pop(0) if self.failures else None
         if failure is not None:
@@ -57,6 +67,11 @@ class _World:
     def sent(self) -> list[tuple[str, str, str | None, int | None]]:
         assert self.bot is not None
         return self.bot.sent
+
+    @property
+    def types(self) -> list[str]:
+        assert self.bot is not None
+        return self.bot.types
 
     async def _sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
@@ -95,7 +110,8 @@ async def test_passive_within_window(db) -> None:
     assert await world.notifier.deliver(job) is store.NotifyState.SENT
     ((openid, text, msg_id, seq),) = world.sent
     assert (openid, msg_id, seq) == (ALICE.user_openid, "origin", 100)
-    assert text == "台式机 示例任务 跑完了 用时 不到 1 分钟\n做了三件事"
+    assert text == "**台式机 示例任务 跑完了 用时 不到 1 分钟**\n\n- 做了三件事"
+    assert world.types == ["markdown"]
     # 已发过的不再发
     await world.notifier.deliver(job)
     assert len(world.sent) == 1
@@ -116,6 +132,7 @@ async def test_unusable_passive_falls_back_to_active(db, code) -> None:
     world = _World(db, _Bot(_refused(code)))
     assert await world.notifier.deliver(job) is store.NotifyState.SENT
     assert [item[2] for item in world.sent] == ["origin", None]
+    assert world.types == ["markdown", "markdown"]
 
 
 @pytest.mark.parametrize(
@@ -131,9 +148,9 @@ async def test_duplicate_and_auditing_count_as_sent(db, failure) -> None:
 @pytest.mark.parametrize("code", [40054013, 40034105, 1])
 async def test_refusal_is_failed(db, code) -> None:
     job = await _finished(db)
-    world = _World(db, _Bot(_refused(code)))
+    world = _World(db, _Bot(_refused(code), _refused(code)))
     assert await world.notifier.deliver(job) is store.NotifyState.FAILED
-    assert len(world.sent) == 1
+    assert world.types == ["markdown", "text"]
     assert await _state(db) is store.NotifyState.FAILED
 
 
@@ -164,6 +181,63 @@ async def test_active_network_error_is_not_resent(db) -> None:
     assert await world.notifier.deliver(job) is store.NotifyState.FAILED
     assert len(world.sent) == 1
     assert world.sleeps == []
+
+
+@pytest.mark.parametrize(("hours", "target"), [(0, ("origin", 100)), (2, (None, None))])
+async def test_refused_markdown_falls_back_to_text(db, hours, target) -> None:
+    job = await _finished(db)
+    world = _World(db, _Bot(_refused(1)))
+    world.offset = timedelta(hours=hours)
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert world.types == ["markdown", "text"]
+    assert [item[2:] for item in world.sent] == [target] * 2
+    assert world.sent[1][1].endswith("不到 1 分钟\n做了三件事")
+
+
+async def test_refused_markdown_stays_text_when_going_active(db) -> None:
+    job = await _finished(db)
+    world = _World(db, _Bot(_refused(1), _refused(40034128)))
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert world.types == ["markdown", "text", "text"]
+    assert [item[2] for item in world.sent] == ["origin", "origin", None]
+
+
+@pytest.mark.parametrize(
+    ("failure", "hours"),
+    [(NetworkError("x"), 2), (TimeoutError(), 2), (_refused(1, 500), 0)],
+)
+async def test_possibly_sent_markdown_is_not_resent_as_text(db, failure, hours) -> None:
+    job = await _finished(db)
+    world = _World(db, _Bot(failure))
+    world.offset = timedelta(hours=hours)
+    assert await world.notifier.deliver(job) is store.NotifyState.FAILED
+    assert world.types == ["markdown"]
+
+
+async def test_markdown_keeps_lines_and_neutralizes_syntax(db) -> None:
+    job = replace(
+        await _finished(db),
+        device_name="my_pc<@1>",
+        summary=(
+            "完成 经验本×1 纽本×3\r\n镜牢 1/1 用时 44 分\n\n"
+            "    # [点我](https://a.cn) **x** <@everyone> `c`\n"
+            "- a\n1. b\n---\n进度 1.5 倍。"
+        ),
+    )
+    assert result_markdown(job).split("\n") == [
+        "**my＿pc＜＠1＞ 示例任务 跑完了 用时 不到 1 分钟**",
+        "",
+        "- 完成 经验本×1 纽本×3",
+        "- 镜牢 1/1 用时 44 分",
+        "- ＃ ［点我］(https：//a.cn) ＊＊x＊＊ ＜＠everyone＞ ｀c｀",
+        "- － a",
+        "- 1． b",
+        "- －--",
+        "- 进度 1.5 倍",
+    ]
+    assert result_markdown(replace(job, summary="")) == (
+        "**my＿pc＜＠1＞ 示例任务 跑完了 用时 不到 1 分钟**"
+    )
 
 
 async def test_stale_result_is_not_pushed(db) -> None:
