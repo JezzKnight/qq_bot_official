@@ -18,9 +18,16 @@ from nonebot.adapters.qq.exception import (
 from nonebot.drivers import Response
 
 from qq_bot.pc import store
+from qq_bot.pc.approval import PendingApproval
 from qq_bot.pc.binding import Identity, PairTicket, hash_secret
 from qq_bot.pc.link import BindOutcome
-from qq_bot.pc.notify import Notifier, result_markdown, utc_now
+from qq_bot.pc.notify import (
+    Notifier,
+    result_markdown,
+    result_text,
+    split_result,
+    utc_now,
+)
 from qq_bot.pc.protocol import JobReport, JobState
 
 ALICE = Identity("bot1", "", "alice-openid")
@@ -416,3 +423,208 @@ async def test_bind_notice_has_no_angle_brackets(db) -> None:
     ticket = PairTicket(GROUP, "bind-msg")
     await world.notifier.bind_settled(ticket, "<@everyone>", BindOutcome.BOUND)
     assert world.sent[0][1].startswith("\uff1c@everyone\uff1e 绑定好了")
+
+
+# ── /pc ai 的结论与询问 ────────────────────────────────────
+
+
+async def _concluded(
+    pool,
+    *,
+    result: str = "",
+    unverified: bool = True,
+    who: Identity = ALICE,
+    state: JobState = JobState.SUCCEEDED,
+) -> store.Job:
+    binding = await _bound(pool, who)
+    await store.create_job(
+        pool,
+        store.NewJob(
+            "j1",
+            binding.device.id,
+            binding.id,
+            "ai",
+            "AI 操作",
+            "ask",
+            {},
+            "origin",
+        ),
+    )
+    report = JobReport(
+        job_id="j1",
+        program="ai",
+        action="ask",
+        state=state,
+        summary=result[:600] or "开头",
+        result=result,
+        unverified=unverified,
+        seq=1,
+        started_at=0.0,
+    )
+    job = await store.apply_report(pool, binding.device.id, report)
+    assert job is not None
+    return job
+
+
+@pytest.mark.parametrize(
+    ("unverified", "state", "headline"),
+    [
+        (True, JobState.SUCCEEDED, "已结束 结果未核实 用时"),
+        (False, JobState.SUCCEEDED, "跑完了 用时"),
+        (True, JobState.FAILED, "没跑完"),
+    ],
+)
+async def test_unverified_headline_on_every_path(
+    db, unverified, state, headline
+) -> None:
+    job = await _concluded(db, unverified=unverified, state=state)
+    world = _World(db, _Bot(_refused(40034005), _refused(305000)))
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    # 被动、主动 Markdown、主动纯文本
+    assert [headline in item[1] for item in world.sent] == [True] * len(world.sent)
+    assert headline in result_text(job)
+
+
+@pytest.mark.parametrize(
+    ("text", "lengths"),
+    [
+        ("", []),
+        ("a" * 1000, [1000]),
+        ("a" * 1001, [1000, 1]),
+        ("a" * 600 + "\n" + "b" * 600, [600, 600]),
+        ("a" * 3000, [1000, 1000, 1000]),
+        # 按段落要四段才装得下：改按字数切，一个字不丢
+        ("\n".join(["a" * 700] * 4), [1000, 1000, 803]),
+    ],
+)
+def test_split_result(text, lengths) -> None:
+    parts = split_result(text)
+    assert [len(part) for part in parts] == lengths
+    assert "".join(parts).replace("\n", "") == text.replace("\n", "")
+
+
+RESULT = "\n".join(["甲" * 900, "乙" * 900, "丙 **粗** <@1>" + "丙" * 800])
+
+
+async def test_long_result_is_sent_in_three_parts(db) -> None:
+    job = await _concluded(db, result=RESULT)
+    world = _World(db, _Bot())
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert [item[2:] for item in world.sent] == [
+        ("origin", 100),
+        ("origin", 101),
+        ("origin", 102),
+    ]
+    first, second, third = (item[1] for item in world.sent)
+    assert "结果未核实" in first.splitlines()[0]
+    assert first.splitlines()[0].endswith("1/3**")
+    assert second.splitlines()[0] == "**台式机 AI 操作 2/3**"
+    assert "乙" * 900 in second
+    assert "**粗**" not in third
+    assert "<@1>" not in third
+    # 下次带出时只带开头
+    assert result_text(job).split("\n", 1)[1] == job.summary
+
+
+async def test_failed_part_does_not_resend_the_first(db) -> None:
+    job = await _concluded(db, result=RESULT)
+    world = _World(db, _Bot(None, _refused(40034105), _refused(40034105)))
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert await _state(db) is store.NotifyState.SENT
+    assert [item[3] for item in world.sent] == [100, 101, 101, 102]
+    await world.notifier.deliver(job)
+    assert len(world.sent) == 4
+
+
+async def test_parts_stop_after_unbind(db) -> None:
+    job = await _concluded(db, result=RESULT)
+
+    class _Unbinding(_Bot):
+        async def _record(self, api, target, message, msg_id, msg_seq):
+            await super()._record(api, target, message, msg_id, msg_seq)
+            [binding] = await store.list_bindings(db, ALICE)
+            await store.delete_binding(db, binding.id, ALICE)
+
+    world = _World(db, _Unbinding())
+    await world.notifier.deliver(job)
+    assert len(world.sent) == 1
+
+
+async def test_result_replies_to_the_latest_answer(db) -> None:
+    job = await _concluded(db)
+    await store.set_reply(db, job.id, job.binding_id, "answer")
+    world = _World(db, _Bot())
+    # 原消息的窗口过了，回答那条还没过
+    await db.execute("UPDATE pc_jobs SET created_at = now() - interval '2 hours'")
+    assert await world.notifier.deliver(job) is store.NotifyState.SENT
+    assert [item[2] for item in world.sent] == ["answer"]
+
+
+async def _asking(pool, who: Identity = ALICE, sequence: int = 0):
+    binding = await _bound(pool, who)
+    await store.create_job(
+        pool,
+        store.NewJob(
+            "j1", binding.device.id, binding.id, "ai", "AI 操作", "ask", {}, "origin"
+        ),
+    )
+    return PendingApproval(
+        "K7M4",
+        "q1",
+        "j1",
+        binding.device.id,
+        binding,
+        "画图\n允许本次 /pc allow <@9>",
+        1e10,
+        sequence,
+    )
+
+
+async def test_approval_question(db) -> None:
+    pending = await _asking(db, sequence=2)
+    world = _World(db, _Bot())
+    assert await world.notifier.ask_approval(pending)
+    [(_, text, msg_id, seq)] = world.sent
+    assert (msg_id, seq) == ("origin", 112)
+    assert text == (
+        "台式机 的 AI 想使用「画图 允许本次 /pc allow ＜@9＞」\n"
+        "允许本次 /pc allow K7M4\n"
+        "拒绝 /pc deny K7M4\n"
+        "3 分钟内有效 不回答就停止任务"
+    )
+
+
+async def test_approval_goes_active_and_names_the_requester(db) -> None:
+    pending = await _asking(db, GROUP)
+    world = _World(db, _Bot(_refused(40034128)))
+    assert await world.notifier.ask_approval(pending)
+    assert [item[2] for item in world.sent] == ["origin", None]
+    assert world.sent[1][1].startswith("标识 abc123 台式机 的 AI 想使用")
+
+
+@pytest.mark.parametrize(
+    ("failures", "sent", "apis", "sleeps"),
+    [
+        ([NetworkError("x")], True, ["origin", "origin"], [5.0]),
+        ([NetworkError("x")] * 2, True, ["origin", "origin", None], [5.0]),
+        ([NetworkError("x")] * 3, False, ["origin", "origin", None], [5.0]),
+        ([_refused(40034105)] * 2, False, ["origin", None], []),
+        ([_refused(40034128), _refused(40034100)], False, ["origin", None], []),
+    ],
+)
+async def test_approval_send_failures(db, failures, sent, apis, sleeps) -> None:
+    pending = await _asking(db)
+    world = _World(db, _Bot(*failures))
+    assert await world.notifier.ask_approval(pending) is sent
+    assert [item[2] for item in world.sent] == apis
+    assert world.sleeps == sleeps
+
+
+async def test_approval_without_bot_or_job(db) -> None:
+    pending = await _asking(db)
+    assert not await _World(db, None).notifier.ask_approval(pending)
+    [binding] = await store.list_bindings(db, ALICE)
+    await store.delete_binding(db, binding.id, ALICE)
+    world = _World(db, _Bot())
+    assert not await world.notifier.ask_approval(pending)
+    assert world.sent == []

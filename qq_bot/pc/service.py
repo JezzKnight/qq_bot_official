@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 import time
 from collections import deque
@@ -39,17 +40,29 @@ from qq_bot.pc.link import (
 )
 from qq_bot.pc.notify import (
     TIMED_STATES,
+    UNVERIFIED,
     format_duration,
     plain_text,
     result_text,
     utc_now,
 )
-from qq_bot.pc.protocol import BUSY_CODE, BindingKind, JobState, Run, Shot, Source
+from qq_bot.pc.protocol import (
+    BUSY_CODE,
+    PROMPT_LIMIT,
+    ApprovalDecision,
+    ApprovalResult,
+    BindingKind,
+    JobState,
+    Run,
+    Shot,
+    Source,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from datetime import datetime
 
+    from qq_bot.pc.approval import PendingApproval
     from qq_bot.pc.binding import Identity
     from qq_bot.pc.link import ClaimResult, SessionView
     from qq_bot.pc.protocol import ProgramInfo, RunResult
@@ -73,10 +86,18 @@ HOW_TO_BIND = """在电脑客户端点 获取配对码 然后在这里发 /pc bi
 BAD_CODE = "配对码不对或已过期 在电脑上重新取一个"
 TOO_MANY_GUESSES = "试得太多了 10 分钟后再来"
 CANCELLED = "已取消这次绑定"
+AI_DISABLED = "没有开启 AI 操作 要在电脑客户端里打开"
+AI_EMPTY = "要写让 AI 做什么 /pc ai <一句话>"
+AI_UNSENDABLE = "这句话里有发不出去的字符 改一下再发"
+NO_REQUEST = "没有等你确认的请求"
+# ``ai`` 后面整句原样交给电脑，要在按空格拆分之前认出来
+_AI = re.compile(r"\s*ai(?=\s|$)", re.IGNORECASE)
 HELP_TEXT = """电脑操作指令
 /pc 看电脑和任务状态
 /pc bind <配对码> 绑定电脑
 /pc run <程序> [动作] [参数=值] [@电脑]
+/pc ai [@电脑] <一句话> 让电脑上的 AI 操作桌面
+/pc allow <码> 或 deny <码> 回答 AI 的询问
 /pc stop [@电脑]
 /pc shot [@电脑] 看当前屏幕 要先在电脑客户端里开启
 /pc unbind <电脑>
@@ -127,6 +148,11 @@ class LinkPort(Protocol):
     async def unbind(self, binding: store.Binding) -> bool: ...
     async def run(self, binding: store.Binding, message: Run) -> RunResult: ...
     async def stop(self, binding: store.Binding, job_id: str) -> None: ...
+    async def answer(self, binding: store.Binding, result: ApprovalResult) -> None: ...
+    def take_approval(
+        self, identity: Identity, code: str
+    ) -> PendingApproval | None: ...
+    def pending_approval(self, binding_id: int) -> PendingApproval | None: ...
     async def shot(self, binding: store.Binding, message: Shot) -> bytes: ...
 
 
@@ -151,6 +177,52 @@ def _split(args: str) -> _Words | ActionError:
     if devices and not devices[0]:
         return ActionError("@ 后面要紧跟电脑名")
     return _Words(words, devices[0] if devices else None)
+
+
+@dataclass(frozen=True)
+class _Prompt:
+    """``/pc ai`` 的参数；正文不进 repr。"""
+
+    text: str = field(repr=False)
+    device: str | None
+
+
+@dataclass(frozen=True)
+class _Target:
+    """可以下发任务的电脑。"""
+
+    job_id: str
+    binding: store.Binding
+    session: SessionView
+
+
+def _split_ai(args: str) -> _Prompt | ActionError | None:
+    """不是 ``ai`` 指令返回 None。只有第一个词以 ``@`` 开头时才是电脑名。"""
+    match = _AI.match(args)
+    if match is None:
+        return None
+    text = args[match.end() :].strip()
+    if not text.startswith(("@", _FULLWIDTH_AT)):
+        return _Prompt(text, None)
+    first = text.split(maxsplit=1)[0]
+    if len(first) == 1:
+        return ActionError("@ 后面要紧跟电脑名")
+    return _Prompt(text[len(first) :].lstrip(), first[1:])
+
+
+def _bad_prompt(text: str) -> str | None:
+    """超长不截断，发不出去不改写：都直接拒绝。"""
+    if not text:
+        return AI_EMPTY
+    if len(text) > PROMPT_LIMIT:
+        return f"太长了 最多 {PROMPT_LIMIT} 字 现在 {len(text)} 字"
+    if "\x00" in text:
+        return AI_UNSENDABLE
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return AI_UNSENDABLE
+    return None
 
 
 def _find(bindings: list[store.Binding], name: str) -> store.Binding | ActionError:
@@ -211,6 +283,10 @@ def _usage(program: ProgramInfo, device_name: str) -> list[str]:
     if not program.actions:
         lines.append("没有开启任何动作")
     for action in program.actions:
+        if action.prompt:
+            lines.append(f"{action.title} {action.description}".rstrip())
+            lines.append("用法 /pc ai <一句话>")
+            continue
         if needs_update(action):
             lines.append(f"{action.title} 需要更新机器人")
             continue
@@ -256,14 +332,21 @@ class PcService:
         if not request.identity.is_complete or not request.message_id:
             logger.warning("指令缺少身份字段或消息号，已拒绝")
             return PcReply(UNIDENTIFIED)
-        parsed = _split(request.args)
+        parsed = _split_ai(request.args) or _split(request.args)
         if isinstance(parsed, ActionError):
             return PcReply(parsed.message)
         # 解绑会级联删除任务记录，要先取；其他指令执行完再取，
         # 执行期间被移除的绑定不会再带出结果
-        unbinding = bool(parsed.words) and parsed.words[0].casefold() == "unbind"
+        unbinding = (
+            isinstance(parsed, _Words)
+            and bool(parsed.words)
+            and parsed.words[0].casefold() == "unbind"
+        )
         failed = await self._failed(request.identity) if unbinding else []
-        text = await self._dispatch(request, parsed)
+        if isinstance(parsed, _Prompt):
+            text = await self._ai(request, parsed)
+        else:
+            text = await self._dispatch(request, parsed)
         if isinstance(text, bytes):
             # 图片带不了文字，未送达的结果留到下一条指令
             return PcReply("", image=text)
@@ -295,6 +378,8 @@ class PcService:
             return await self._bind(request, rest)
         if command == "run":
             return await self._run(request, rest, parsed.device)
+        if command in ("allow", "deny"):
+            return await self._answer(request, command == "allow", "".join(rest))
         if command == "stop":
             return await self._stop(identity, parsed.device)
         if command == "shot":
@@ -346,6 +431,7 @@ class PcService:
             else:
                 lines.append(f"{device.name} 在线")
             job = jobs.get(binding.id)
+            pending = self._link.pending_approval(binding.id)
             if await self._busy_elsewhere(binding):
                 # 别的身份的任务：只说有，不说是什么
                 lines.append("  正在执行其他任务")
@@ -353,6 +439,11 @@ class PcService:
                     job = None
             if job is not None:
                 lines.extend(f"  {line}" for line in self._job_lines(job))
+            if pending is not None:
+                lines.append(
+                    f"  想使用「{' '.join(pending.subject.split())}」 "
+                    f"/pc allow {pending.code} 或 /pc deny {pending.code}"
+                )
             if session is not None:
                 usable = _names(session.programs)
                 lines.append(f"  可用程序 {usable}" if usable else "  还没有添加程序")
@@ -360,9 +451,8 @@ class PcService:
                     lines.append("  可以截屏 /pc shot")
         return "\n".join(lines)
 
-    async def _run(  # noqa: PLR0911
-        self, request: PcRequest, words: list[str], name: str | None
-    ) -> str:
+    async def _target(self, request: PcRequest, name: str | None) -> _Target | str:
+        """选电脑并确认能下发；否则返回给用户的话（重复消息是空串）。"""
         identity = request.identity
         job_id = store.job_id_for(identity.bot_id, request.message_id)
         # 同一条消息重复到达：不下发也不回复
@@ -381,6 +471,13 @@ class PcService:
             return f"{device.name} 正在跑 {job.title} 已经 {elapsed} 要停就发 /pc stop"
         if await self._busy_elsewhere(binding):
             return _other_job(device)
+        return _Target(job_id, binding, session)
+
+    async def _run(self, request: PcRequest, words: list[str], name: str | None) -> str:
+        target = await self._target(request, name)
+        if isinstance(target, str):
+            return target
+        session, device = target.session, target.binding.device
         if words and find_program(session.programs, words[0]) is None:
             usable = _names(session.programs)
             if not usable:
@@ -389,7 +486,58 @@ class PcService:
         resolved = resolve(session.programs, words)
         if isinstance(resolved, ActionError):
             return resolved.message
-        return await self._launch(binding, job_id, request.message_id, resolved)
+        return await self._launch(
+            target.binding, target.job_id, request.message_id, resolved
+        )
+
+    async def _ai(self, request: PcRequest, prompt: _Prompt) -> str:
+        """整句原样下发给接受整句话的动作；正文不写库、不写日志。"""
+        refusal = _bad_prompt(prompt.text)
+        if refusal is not None:
+            return refusal
+        target = await self._target(request, prompt.device)
+        if isinstance(target, str):
+            return target
+        for program in target.session.programs:
+            for action in program.actions:
+                if action.prompt:
+                    return await self._launch(
+                        target.binding,
+                        target.job_id,
+                        request.message_id,
+                        ResolvedAction(program, action, {}),
+                        prompt.text,
+                    )
+        return f"{target.binding.device.name} {AI_DISABLED}"
+
+    async def _answer(self, request: PcRequest, allowed: bool, code: str) -> str:  # noqa: FBT001
+        """回答询问。不是发起人、码错、过期、答过：回复逐字相同。"""
+        if self._seen(request):
+            return ""
+        pending = self._link.take_approval(request.identity, code)
+        if pending is None:
+            return NO_REQUEST
+        binding, device = pending.binding, pending.binding.device
+        # 先记下这条消息：之后的询问和结束通知用它做被动回复
+        await store.set_reply(
+            self._pool, pending.job_id, binding.id, request.message_id
+        )
+        result = ApprovalResult(
+            request_id=pending.request_id,
+            job_id=pending.job_id,
+            decision=ApprovalDecision.ALLOW if allowed else ApprovalDecision.DENY,
+            source=_source(binding.identity),
+        )
+        try:
+            await self._link.answer(binding, result)
+        except DeviceOffline:
+            return self._offline(device)
+        except DeviceTimeout:
+            return f"{device.name} 没有回应 稍后发 /pc 看结果"
+        except BindingRevoked:
+            return _revoked(device)
+        subject = " ".join(pending.subject.split())
+        return f"已允许 {subject} 只限这次任务" if allowed else f"已拒绝 {subject}"
 
     async def _launch(  # noqa: PLR0911
         self,
@@ -397,6 +545,7 @@ class PcService:
         job_id: str,
         origin_msg_id: str,
         resolved: ResolvedAction,
+        prompt: str | None = None,
     ) -> str:
         """写任务、下发、按客户端应答组织回复。"""
         program, action = resolved.program, resolved.action
@@ -421,6 +570,7 @@ class PcService:
             program=program.name,
             action=action.name,
             params=resolved.params,
+            prompt=prompt,
             expires_at=time.time() + RUN_TTL_SECONDS,
             source=_source(binding.identity),
         )
@@ -630,7 +780,10 @@ class PcService:
             return lines
         if job.state is JobState.PENDING:
             return [f"{job.title} 已下发 还没有进度"]
-        text = f"上次 {job.title} {_PAST.get(job.state, job.state.value)}"
+        word = _PAST.get(job.state, job.state.value)
+        if job.unverified and job.state is JobState.SUCCEEDED:
+            word = UNVERIFIED
+        text = f"上次 {job.title} {word}"
         if job.state in TIMED_STATES and job.finished_at is not None:
             text += f" 用时 {format_duration(job.finished_at - job.created_at)}"
         # 拒绝不走结果回报，原因只能在这里看到

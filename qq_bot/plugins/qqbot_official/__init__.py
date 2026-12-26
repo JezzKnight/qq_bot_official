@@ -30,6 +30,7 @@ from nonebot.typing import T_State
 from qq_bot.ai.model_registry import get_registry
 from qq_bot.chat import conversation, passive_window, presence
 from qq_bot.chat.autotrigger import maybe_autotrigger
+from qq_bot.chat.commands import parse_command
 from qq_bot.chat.conversation_config import get_conversation_config
 from qq_bot.chat.turn import run_turn
 from qq_bot.memory.memory_config import get_memory_config
@@ -471,7 +472,11 @@ if _FULL_GROUP:
 async def handle_cmd(bot: Bot, event: QQMessageEvent, state: T_State) -> None:
     repo = await get_memory()
     reply = QQReply(bot, event)
-    if getattr(event, "group_openid", None):
+    # /pc 的消息带配对码和给电脑的话，附了图片也不落库
+    if (
+        getattr(event, "group_openid", None)
+        and parse_command(_plain_text(event))[0] != "pc"
+    ):
         incoming = qq_from_event(event, reply=reply)
         await _record_early_direct_image(bot, event, incoming)
     # 不在这里拦截 None：/reboot 不依赖记忆库，仍然可用

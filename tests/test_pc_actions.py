@@ -120,3 +120,12 @@ def test_unknown_param_type_only_blocks_that_action() -> None:
     )
     assert _error("p new", (program,)) == "p 的 新动作 需要更新机器人才能用"
     assert isinstance(resolve((program,), ["p", "check"]), ResolvedAction)
+
+
+def test_prompt_action_is_not_run_with_words() -> None:
+    ask = ActionInfo(
+        name="ask", title="提问", description="", default=True, prompt=True
+    )
+    ai = ProgramInfo(name="ai", title="AI 操作", ready=True, note="", actions=[ask])
+    for words in ("ai", "ai ask", "ai 打开记事本", "ai x=1"):
+        assert "/pc ai" in _error(words, (ai,))

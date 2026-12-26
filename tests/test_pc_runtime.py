@@ -158,7 +158,10 @@ class _Bot:
         self.texts: list[str] = []
 
     async def send_to_c2c(self, openid, message, msg_id=None, msg_seq=None):  # noqa: ARG002
-        self.texts.append(message.data["markdown"].content)
+        data = message.data
+        self.texts.append(
+            data["markdown"].content if message.type == "markdown" else data["text"]
+        )
 
     async def send_to_group(self, group_openid, message, msg_id=None, msg_seq=None):
         raise NotImplementedError
@@ -233,7 +236,10 @@ async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> N
     assert job.state is JobState.SUCCEEDED
 
 
-async def test_approval_is_never_granted_without_a_way_to_ask(db, tmp_path) -> None:
+@pytest.mark.parametrize("connected", [False, True])
+async def test_approval_is_asked_or_refused(db, tmp_path, connected) -> None:
+    bot = _Bot()
+
     async def pool():
         return db
 
@@ -241,7 +247,7 @@ async def test_approval_is_never_granted_without_a_way_to_ask(db, tmp_path) -> N
     runtime = PcRuntime(
         load_config=lambda: _config(tmp_path, port),
         get_pool=pool,
-        get_bot=lambda _bot_id: None,
+        get_bot=lambda _bot_id: bot if connected else None,
     )
     device = await store.register_device(db, "台式机", hash_secret("token"))
     assert device is not None
@@ -274,9 +280,16 @@ async def test_approval_is_never_granted_without_a_way_to_ask(db, tmp_path) -> N
                 request_id="q1", job_id="j1", subject="画图", expires_at=1e10
             )
             await ws.send(ask.model_dump_json())
-            raw = await asyncio.wait_for(ws.recv(), TIMEOUT)
-            result = parse_server_message(raw)
-            assert isinstance(result, ApprovalResult)
-            assert result.decision is ApprovalDecision.UNDELIVERABLE
+            if connected:
+                for _ in range(500):
+                    if bot.texts:
+                        break
+                    await asyncio.sleep(0.01)
+                assert "想使用「画图」" in bot.texts[0]
+            else:
+                raw = await asyncio.wait_for(ws.recv(), TIMEOUT)
+                result = parse_server_message(raw)
+                assert isinstance(result, ApprovalResult)
+                assert result.decision is ApprovalDecision.UNDELIVERABLE
     finally:
         await asyncio.wait_for(runtime.close(), 30)

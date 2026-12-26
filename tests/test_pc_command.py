@@ -134,3 +134,23 @@ async def test_timed_out_screenshot_may_have_been_sent(commands, monkeypatch) ->
     )
     await commands._pc(None, reply, "shot", "b9")
     reply.passive.assert_awaited_once_with("发送超时 可能已发出")
+
+
+@pytest.mark.parametrize(
+    ("text", "recorded"), [("/pc ai 打开记事本", False), ("/whoami", True)]
+)
+@pytest.mark.usefixtures("commands")
+async def test_pc_text_is_never_stored_with_its_image(
+    monkeypatch, text, recorded
+) -> None:
+    from qq_bot.plugins import qqbot_official as plugin
+
+    record = AsyncMock()
+    monkeypatch.setattr(plugin, "_record_early_direct_image", record)
+    monkeypatch.setattr(plugin, "get_memory", AsyncMock(return_value=None))
+    monkeypatch.setattr(plugin, "handle_command", AsyncMock())
+    monkeypatch.setattr(plugin, "qq_from_event", lambda *_a, **_k: None)
+    event = _event(text)
+    event.group_openid = "g1"
+    await plugin.handle_cmd(SimpleNamespace(self_id="b"), event, {})
+    assert record.await_count == int(recorded)

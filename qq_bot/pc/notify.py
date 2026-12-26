@@ -2,6 +2,9 @@
 
 发起任务的是哪个身份就发回哪个会话（群或私聊）。55 分钟内被动回复原消息，
 之后发主动消息；都不成功记为 ``failed``，由同一身份的 ``/pc`` 指令带出。
+``/pc ai`` 的结论分段发送，第一段决定投递状态；授权询问也从这里发。
+发起人回答过询问的任务，被动回复改用他回答的那条消息。
+
 同一个任务按任务号互斥：连接服务的回调和启动后的补投可能同时处理它。
 每次发送前重新确认绑定还在（解绑会级联删掉任务记录）。
 
@@ -14,6 +17,7 @@ import asyncio
 import logging
 import re
 import weakref
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from http import HTTPStatus
@@ -38,6 +42,7 @@ if TYPE_CHECKING:
 
     import asyncpg
 
+    from qq_bot.pc.approval import PendingApproval
     from qq_bot.pc.binding import Identity, PairTicket
 
 logger = logging.getLogger(__name__)
@@ -49,6 +54,11 @@ SEND_TIMEOUT = 25.0
 # 固定序号：重试同一条被动回复时平台会去重。指令回复从 1 起编号，避开它
 RESULT_MSG_SEQ = 100
 BOUND_MSG_SEQ = 101
+# 询问从 110 起，同一任务每问一次加一。结论分段用 100 到 102
+APPROVAL_MSG_SEQ = 110
+APPROVAL_RETRY_DELAYS = (5.0,)
+SEGMENT_LIMIT = 1000
+MAX_SEGMENTS = 3
 
 _DUPLICATE = frozenset({40054005})
 _AUDITING = frozenset({304023, 304024})
@@ -66,6 +76,8 @@ _HEADLINES = {
     JobState.REJECTED: "没有接受",
     JobState.LOST: "没有记录 说不准跑没跑",
 }
+# 程序自称完成但没人核实过：任何一处都不能说成成功
+UNVERIFIED = "已结束 结果未核实"
 # 只有这几种结局的用时有意义
 TIMED_STATES = frozenset({JobState.SUCCEEDED, JobState.TIMED_OUT, JobState.STOPPED})
 
@@ -143,7 +155,10 @@ def format_duration(delta: timedelta) -> str:
 
 
 def _headline(job: store.Job, device_name: str, title: str) -> str:
-    text = f"{device_name} {title} {_HEADLINES.get(job.state, job.state.value)}"
+    word = _HEADLINES.get(job.state, job.state.value)
+    if job.unverified and job.state is JobState.SUCCEEDED:
+        word = UNVERIFIED
+    text = f"{device_name} {title} {word}"
     if job.state in TIMED_STATES and job.finished_at is not None:
         text += f" 用时 {format_duration(job.finished_at - job.created_at)}"
     return text
@@ -163,16 +178,81 @@ def _inert(line: str) -> str:
     return _ORDERED_MARK.sub("\\1\uff0e", line)
 
 
+def _markdown(title: str, body: str) -> str:
+    """``title`` 要已经处理过语法；正文每行一个列表项。"""
+    items = [
+        f"- {line}" for line in map(_inert, normalize_typing(body).splitlines()) if line
+    ]
+    head = f"**{title}**"
+    return "\n".join([head, "", *items]) if items else head
+
+
 def result_markdown(job: store.Job, prefix: str = "") -> str:
     """加粗的标题行，摘要每行一个列表项（单个换行会被 Markdown 合并）。"""
     title = _headline(job, _inert(job.device_name), _inert(job.title))
-    items = [
-        f"- {line}"
-        for line in map(_inert, normalize_typing(job.summary).splitlines())
-        if line
-    ]
-    head = f"**{prefix}{title}**"
-    return "\n".join([head, "", *items]) if items else head
+    return _markdown(f"{prefix}{title}", job.summary)
+
+
+def split_result(text: str) -> list[str]:
+    """按段落切成每段 ≤1000 字、最多 3 段。
+
+    结论限长 3000 字（超长的标注由客户端写进正文），所以按段落装不下时改按
+    字数切，不丢字。
+    """
+    text = text.strip()
+    parts: list[str] = []
+    current = ""
+    for line in text.splitlines():
+        joined = f"{current}\n{line}" if current else line
+        if len(joined) <= SEGMENT_LIMIT:
+            current = joined
+            continue
+        if current:
+            parts.append(current)
+        rest = line
+        while len(rest) > SEGMENT_LIMIT:
+            parts.append(rest[:SEGMENT_LIMIT])
+            rest = rest[SEGMENT_LIMIT:]
+        current = rest
+    if current:
+        parts.append(current)
+    if len(parts) > MAX_SEGMENTS:
+        starts = range(0, len(text), SEGMENT_LIMIT)
+        parts = [text[i : i + SEGMENT_LIMIT] for i in starts][:MAX_SEGMENTS]
+    return parts
+
+
+@dataclass(frozen=True)
+class _Segment:
+    """结果的一段。``title`` 和 ``markdown_title`` 是同一行标题。"""
+
+    title: str
+    markdown_title: str
+    body: str
+
+
+def _segments(job: store.Job) -> list[_Segment]:
+    """没有完整结论的任务就是一段摘要。"""
+    bodies = split_result(job.result) or [job.summary]
+    total = len(bodies)
+    names = (job.device_name, job.title)
+    inert = (_inert(job.device_name), _inert(job.title))
+    segments = []
+    for number, body in enumerate(bodies, start=1):
+        label = f" {number}/{total}" if total > 1 else ""
+        if number == 1:
+            title, marked = _headline(job, *names), _headline(job, *inert)
+        else:
+            title, marked = " ".join(names), " ".join(inert)
+        segments.append(_Segment(title + label, marked + label, body))
+    return segments
+
+
+def _reply_to(job: store.Job) -> tuple[str, datetime]:
+    """被动回复用哪条消息，以及它的时间。"""
+    if job.reply_msg_id and job.reply_at is not None:
+        return job.reply_msg_id, job.reply_at
+    return job.origin_msg_id, job.created_at
 
 
 def _classify(error: ActionFailed, *, passive: bool) -> _Outcome:
@@ -229,10 +309,68 @@ class Notifier:
             if self._clock() - finished > STALE_AFTER:
                 state = store.NotifyState.FAILED
             else:
-                state = await self._send_result(current)
+                state = await self._send_segment(current, 0)
             if state not in (store.NotifyState.PENDING, store.NotifyState.NONE):
                 await store.set_notify_state(self._pool, current.id, state)
+            if state is store.NotifyState.SENT:
+                await self._send_rest(current)
             return state
+
+    async def _send_rest(self, job: store.Job) -> None:
+        """后续各段：只在第一段发出后依次发，失败只记日志，不重发整条。"""
+        for index in range(1, len(_segments(job))):
+            state = await self._send_segment(job, index)
+            if state is store.NotifyState.NONE:  # 已经解绑
+                return
+            if state is not store.NotifyState.SENT:
+                logger.warning("电脑结果第 %d 段没有发出: %s", index + 1, state.value)
+
+    async def ask_approval(self, pending: PendingApproval) -> bool:
+        """把授权询问发到任务所属的会话；False 表示没问到。
+
+        先被动回复，发不出去改主动消息。重复送达无害：码只能用一次。
+        """
+
+        async def alive() -> bool:
+            job = await store.get_job(self._pool, pending.job_id)
+            return job is not None and not job.state.is_terminal
+
+        job = await store.get_job(self._pool, pending.job_id)
+        if job is None:
+            return False
+        identity = job.identity
+        # 名称来自客户端：压成一行，免得伪造出别的指令行
+        subject = " ".join(pending.subject.split())
+        text = (
+            f"{job.device_name} 的 AI 想使用「{subject}」\n"
+            f"允许本次 /pc allow {pending.code}\n"
+            f"拒绝 /pc deny {pending.code}\n"
+            "3 分钟内有效 不回答就停止任务"
+        )
+        named = text
+        if identity.kind is BindingKind.GROUP:
+            named = f"标识 {identity.tail} {text}"
+        msg_id, since = _reply_to(job)
+        if self._clock() < since + PASSIVE_WINDOW:
+            outcome = await self._attempt(
+                identity,
+                MessageSegment.text(plain_text(normalize_typing(text))),
+                msg_id,
+                APPROVAL_MSG_SEQ + pending.sequence,
+                alive,
+                APPROVAL_RETRY_DELAYS,
+            )
+            if outcome in (_Outcome.SENT, _Outcome.REVOKED):
+                return outcome is _Outcome.SENT
+        outcome = await self._attempt(
+            identity,
+            MessageSegment.text(plain_text(normalize_typing(named))),
+            None,
+            None,
+            alive,
+            (),
+        )
+        return outcome is _Outcome.SENT
 
     async def flush(self, bot_id: str) -> None:
         """启动或机器人重连后补投。"""
@@ -265,32 +403,36 @@ class Notifier:
         if result is not _Outcome.SENT:
             logger.warning("绑定结果提示没有发出: %s", result.value)
 
-    async def _send_result(self, job: store.Job) -> store.NotifyState:
+    async def _send_segment(self, job: store.Job, index: int) -> store.NotifyState:
         async def alive() -> bool:
             return await store.get_job(self._pool, job.id) is not None
 
         identity = job.identity
-        text = result_text(job)
-        passive = [
-            MessageSegment.markdown(result_markdown(job)),
-            MessageSegment.text(plain_text(normalize_typing(text))),
-        ]
+        segment = _segments(job)[index]
+        msg_seq = RESULT_MSG_SEQ + index
+
+        def forms_for(prefix: str) -> tuple[MessageSegment, MessageSegment]:
+            text = f"{prefix}{segment.title}"
+            if segment.body:
+                text += f"\n{segment.body}"
+            marked = f"{_inert(prefix)} " if prefix else ""
+            return (
+                MessageSegment.markdown(
+                    _markdown(marked + segment.markdown_title, segment.body)
+                ),
+                MessageSegment.text(plain_text(normalize_typing(text))),
+            )
+
+        passive = forms_for("")
         active = passive
         if identity.kind is BindingKind.GROUP:
             # 群主动消息看不出在回复谁，标题行前加发起人的尾号
-            prefix = f"标识 {_inert(identity.tail)} "
-            active = [
-                MessageSegment.markdown(result_markdown(job, prefix)),
-                MessageSegment.text(
-                    plain_text(normalize_typing(f"标识 {identity.tail} {text}"))
-                ),
-            ]
+            active = forms_for(f"标识 {identity.tail} ")
         # 按优先级排列；被拒绝的格式从列表里去掉，改走主动时不再尝试
         forms = list(zip(passive, active, strict=True))
-        if self._clock() < job.created_at + PASSIVE_WINDOW:
-            outcome = await self._attempt_forms(
-                identity, forms, job.origin_msg_id, RESULT_MSG_SEQ, alive
-            )
+        msg_id, since = _reply_to(job)
+        if self._clock() < since + PASSIVE_WINDOW:
+            outcome = await self._attempt_forms(identity, forms, msg_id, msg_seq, alive)
             if outcome is not _Outcome.USE_ACTIVE:
                 return _FINAL[outcome]
         return _FINAL[await self._attempt_forms(identity, forms, None, None, alive)]
@@ -314,17 +456,18 @@ class Notifier:
             )
         return outcome
 
-    async def _attempt(
+    async def _attempt(  # noqa: PLR0913, PLR0917
         self,
         identity: Identity,
         message: MessageSegment,
         msg_id: str | None,
         msg_seq: int | None,
         alive: Callable[[], Awaitable[bool]] | None = None,
+        retries: tuple[float, ...] = RETRY_DELAYS,
     ) -> _Outcome:
         """按一种方式发送（``msg_id`` 为 None 即主动消息），含重试。"""
         passive = msg_id is not None
-        for delay in (0.0, *RETRY_DELAYS):
+        for delay in (0.0, *retries):
             if delay:
                 await self._sleep(delay)
             # 与发送之间不能再有别的等待：重试间隔里可能已经解绑

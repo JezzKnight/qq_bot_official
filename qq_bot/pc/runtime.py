@@ -61,9 +61,8 @@ class _Events:
     ) -> None:
         await self._notifier.bind_settled(ticket, device_name, outcome)
 
-    async def approval_requested(self, pending: PendingApproval) -> bool:  # noqa: ARG002
-        # 还没有发询问的通道：一律按没问到处理，不会放行
-        return False
+    async def approval_requested(self, pending: PendingApproval) -> bool:
+        return await self._notifier.ask_approval(pending)
 
 
 class PcRuntime:

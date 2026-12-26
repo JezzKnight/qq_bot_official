@@ -1,5 +1,7 @@
 """``/pc`` 指令：真实 PostgreSQL + 假连接服务；隔离用例另走真实 TLS 连接。"""
 
+# ruff: noqa: RUF001 —— 断言里要写出全角字符
+
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +24,7 @@ from test_pc_link import (
 from test_pc_link import _device as _pc_device
 
 from qq_bot.pc import store
+from qq_bot.pc.approval import PendingApproval
 from qq_bot.pc.binding import Identity, hash_secret
 from qq_bot.pc.link import (
     SHOT_TIMEOUT_SECONDS,
@@ -38,6 +41,9 @@ from qq_bot.pc.link import (
 from qq_bot.pc.notify import plain_text
 from qq_bot.pc.protocol import (
     ActionInfo,
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalResult,
     BindConfirm,
     BindingKind,
     BindPending,
@@ -54,11 +60,13 @@ from qq_bot.pc.protocol import (
     Stop,
 )
 from qq_bot.pc.service import (
+    AI_DISABLED,
     BAD_CODE,
     CANCELLED,
     HELP_TEXT,
     HOW_TO_BIND,
     NO_JOB,
+    NO_REQUEST,
     NOT_BOUND,
     NOT_YOUR_JOB,
     TOO_MANY_GUESSES,
@@ -98,11 +106,29 @@ class _Link:
     )
     cancels: list[tuple[Identity, str]] = field(default_factory=list)
     cancelled: bool = False
+    programs: tuple[ProgramInfo, ...] = (PROGRAM,)
+    approvals: list[PendingApproval] = field(default_factory=list)
+    answers: list[tuple[store.Binding, ApprovalResult]] = field(default_factory=list)
+
+    def take_approval(self, identity: Identity, code: str) -> PendingApproval | None:
+        for pending in self.approvals:
+            if pending.binding.identity == identity and pending.code == code:
+                self.approvals.remove(pending)
+                return pending
+        return None
+
+    def pending_approval(self, binding_id: int) -> PendingApproval | None:
+        return next((p for p in self.approvals if p.binding.id == binding_id), None)
+
+    async def answer(self, binding: store.Binding, result: ApprovalResult) -> None:
+        self.answers.append((binding, result))
+        if self.failure is not None:
+            raise self.failure
 
     def session(self, device_id: int) -> SessionView | None:
         if device_id not in self.online:
             return None
-        return SessionView((PROGRAM,), 0.0, device_id in self.screenshot)
+        return SessionView(self.programs, 0.0, device_id in self.screenshot)
 
     async def claim(self, code, ticket) -> ClaimResult:
         self.claims.append((code, ticket.identity, ticket.origin_msg_id))
@@ -877,3 +903,194 @@ async def test_reply_has_no_angle_brackets(db) -> None:
     assert "\uff1cb\uff1e 离线" in reply.text
     assert "\uff1cqqbot-at-everyone /\uff1e" in reply.earlier
     assert not set("<>") & set(reply.full_text)
+
+
+# ── /pc ai ────────────────────────────────────────────────
+
+ASK = ActionInfo(name="ask", title="提问", description="", default=True, prompt=True)
+AI = ProgramInfo(name="ai", title="AI 操作", ready=True, note="", actions=[ASK])
+SENTENCE = '打开记事本  写 "a=b & c|d %PATH%"\n第二行 @张三 ＠李四 😀 --help =x'
+
+
+async def _ai_world(db, *owners: Identity):
+    device = await _device(db, "台式机", *owners)
+    link = _Link(online={device.id}, programs=(PROGRAM, AI))
+    return device, link, _Chat(db, link)
+
+
+async def test_ai_sends_the_sentence_unchanged(db) -> None:
+    _, link, chat = await _ai_world(db)
+    assert await chat.send(f"ai  {SENTENCE}  ") == "台式机 开始 AI 操作 完事叫你"
+    [(_, message)] = link.runs
+    assert (message.program, message.action, message.params) == ("ai", "ask", {})
+    assert message.prompt == SENTENCE
+    row = await db.fetchrow("SELECT * FROM pc_jobs")
+    assert row["params"] == {}
+    assert all("记事本" not in str(value) for value in row.values())
+
+
+@pytest.mark.parametrize(
+    ("args", "prompt"),
+    [
+        ("ai @台式机 画一个圆", "画一个圆"),
+        ("AI ＠台式机\n画一个圆", "画一个圆"),
+        ("ai 发给 @台式机", "发给 @台式机"),
+        ("ai x" + "字" * 1999, "x" + "字" * 1999),
+    ],
+)
+async def test_ai_only_the_first_word_names_a_computer(db, args, prompt) -> None:
+    _, link, chat = await _ai_world(db)
+    await chat.send(args)
+    assert [message.prompt for _, message in link.runs] == [prompt]
+
+
+@pytest.mark.parametrize(
+    ("args", "text"),
+    [
+        ("ai", "要写让 AI 做什么"),
+        ("ai   \n ", "要写让 AI 做什么"),
+        ("ai @台式机", "要写让 AI 做什么"),
+        ("ai @ 画图", "@ 后面要紧跟电脑名"),
+        ("ai @别的 画图", "没有叫 别的 的电脑"),
+        ("ai " + "字" * 2001, "最多 2000 字"),
+        ("ai a\x00b", "发不出去的字符"),
+        ("ai a\ud800b", "发不出去的字符"),
+    ],
+)
+async def test_ai_refuses_without_truncating(db, args, text) -> None:
+    _, link, chat = await _ai_world(db)
+    assert text in await chat.send(args)
+    assert not link.runs
+    assert await _job_count(db) == 0
+
+
+async def test_ai_not_enabled_or_offline(db) -> None:
+    device, link, chat = await _ai_world(db)
+    link.programs = (PROGRAM,)
+    assert await chat.send("ai 画图") == f"台式机 {AI_DISABLED}"
+    link.online.discard(device.id)
+    assert "不在线" in await chat.send("ai 画图")
+    assert await _job_count(db) == 0
+
+
+async def test_run_points_to_ai(db) -> None:
+    _, link, chat = await _ai_world(db)
+    for args in ("run ai", "run ai ask", "run ai 打开记事本"):
+        assert "/pc ai" in await chat.send(args)
+    assert "用法 /pc ai ＜一句话＞" in await chat.send("help ai")
+    assert not link.runs
+
+
+def _pending(binding: store.Binding, job_id: str, code: str = "K7M4"):
+    return PendingApproval(code, "q1", job_id, binding.device.id, binding, "画图", 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("command", "decision", "text"),
+    [
+        ("allow k7m4", ApprovalDecision.ALLOW, "已允许 画图 只限这次任务"),
+        ("deny K7M4", ApprovalDecision.DENY, "已拒绝 画图"),
+    ],
+)
+async def test_answer_from_the_requester(db, command, decision, text) -> None:
+    _, link, chat = await _ai_world(db, ALICE_G1)
+    binding = await _job(db, "j1", ALICE_G1)
+    link.approvals.append(_pending(binding, "j1", command.split()[1]))
+    reply = await chat.send(command, ALICE_G1, message_id="answer")
+    assert reply == text
+    [(target, result)] = link.answers
+    assert target.id == binding.id
+    assert (result.request_id, result.job_id, result.decision) == (
+        "q1",
+        "j1",
+        decision,
+    )
+    assert result.source == Source(kind=ALICE_G1.kind, tail=ALICE_G1.tail)
+    job = await store.get_job(db, "j1")
+    assert job is not None
+    assert job.reply_msg_id == "answer"
+    # 同一条消息重复到达不回；再发一次已经没有可回答的
+    assert await chat.send(command, ALICE_G1, message_id="answer") == ""
+    assert await chat.send(command, ALICE_G1) == NO_REQUEST
+    assert len(link.answers) == 1
+
+
+async def test_invalid_answers_look_alike_and_change_nothing(db) -> None:
+    _, link, chat = await _ai_world(db, ALICE_G1, BOB_G1, ALICE_G2)
+    binding = await _job(db, "j1", ALICE_G1)
+    link.approvals.append(_pending(binding, "j1"))
+    for who in (BOB_G1, ALICE_G2, ALICE):
+        assert await chat.send("allow K7M4", who) == NO_REQUEST
+    for args in ("allow 2222", "allow", "deny"):
+        assert await chat.send(args, ALICE_G1) == NO_REQUEST
+    assert not link.answers
+    job = await store.get_job(db, "j1")
+    assert job is not None
+    assert job.reply_msg_id == ""
+    assert "已允许" in await chat.send("allow K7M4", ALICE_G1)
+
+
+@pytest.mark.parametrize(
+    ("failure", "text"),
+    [
+        (DeviceOffline(), "不在线"),
+        (DeviceTimeout(), "没有回应"),
+        (BindingRevoked(), "已经解绑"),
+    ],
+)
+async def test_answer_that_cannot_be_sent(db, failure, text) -> None:
+    _, link, chat = await _ai_world(db)
+    binding = await _job(db, "j1")
+    link.approvals.append(_pending(binding, "j1"))
+    link.failure = failure
+    assert text in await chat.send("allow K7M4")
+
+
+async def test_status_shows_the_question_only_to_the_requester(db) -> None:
+    device, link, chat = await _ai_world(db, ALICE_G1, BOB_G1)
+    binding = await _job(db, "j1", ALICE_G1)
+    await _apply(db, device, "j1", 1, JobState.RUNNING)
+    link.approvals.append(_pending(binding, "j1"))
+    mine = await chat.send("", ALICE_G1)
+    assert "想使用「画图」 /pc allow K7M4 或 /pc deny K7M4" in mine
+    theirs = await chat.send("", BOB_G1)
+    assert "正在执行其他任务" in theirs
+    assert "画图" not in theirs
+    assert "K7M4" not in theirs
+
+
+async def test_status_does_not_claim_unverified_success(db) -> None:
+    device, _, chat = await _ai_world(db)
+    await _job(db, "j1")
+    await _apply(db, device, "j1", 1, JobState.SUCCEEDED, unverified=True)
+    assert "上次 示例任务 已结束 结果未核实 用时" in await chat.send("")
+
+
+async def test_ai_approval_over_the_real_link(db, tmp_path) -> None:
+    pc = await _pc_device(db, ALICE_G1)
+    await _bind(db, pc.device, BOB_G1)
+    async with _serving(db, tmp_path) as server:
+        chat = _Chat(db, server.link)
+        ws = await _online(server, pc)
+        server.link._current[pc.id].programs = (AI,)
+        task = asyncio.create_task(chat.send(f"ai {SENTENCE}", ALICE_G1))
+        run = await _expect(ws, Run)
+        assert run.prompt == SENTENCE
+        answer = RunResult(job_id=run.job_id, accepted=True, message="")
+        await ws.send(answer.model_dump_json())
+        assert "开始 AI 操作" in await asyncio.wait_for(task, TIMEOUT)
+        ask = ApprovalRequest(
+            request_id="q1", job_id=run.job_id, subject="画图", expires_at=1e10
+        )
+        await ws.send(ask.model_dump_json())
+        for _ in range(500):
+            if server.events.asked:
+                break
+            await asyncio.sleep(0.01)
+        [pending] = server.events.asked
+        assert await chat.send(f"allow {pending.code}", BOB_G1) == NO_REQUEST
+        await _silent(ws)
+        assert "已允许" in await chat.send(f"allow {pending.code}", ALICE_G1)
+        result = await _expect(ws, ApprovalResult)
+        assert result.decision is ApprovalDecision.ALLOW
+        await ws.close()

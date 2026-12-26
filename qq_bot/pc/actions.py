@@ -87,6 +87,12 @@ def _default_action(program: ProgramInfo) -> ActionInfo | ActionError:
     return ActionError(f"{program.name} 要写动作 可选 {names}")
 
 
+def _use_ai(program: ProgramInfo, action: ActionInfo) -> ActionError:
+    return ActionError(
+        f"{program.name} 的 {action.title} 只接受整句话 用 /pc ai <一句话>"
+    )
+
+
 def _int_hint(spec: ParamSpec) -> str:
     if spec.min is not None and spec.max is not None:
         return f"{spec.min} 到 {spec.max} 的整数"
@@ -168,6 +174,8 @@ def resolve(  # noqa: PLR0911
     if rest and "=" not in rest[0] and _FULLWIDTH_EQUALS not in rest[0]:
         action = _find(program.actions, rest[0])
         if action is None:
+            if program.actions and all(item.prompt for item in program.actions):
+                return _use_ai(program, program.actions[0])
             names = " ".join(item.name for item in program.actions) or "无"
             return ActionError(f"{program.name} 没有 {rest[0]} 这个动作 可选 {names}")
         rest = rest[1:]
@@ -176,6 +184,8 @@ def resolve(  # noqa: PLR0911
         if isinstance(chosen, ActionError):
             return chosen
         action = chosen
+    if action.prompt:
+        return _use_ai(program, action)
     if needs_update(action):
         return ActionError(f"{program.name} 的 {action.title} 需要更新机器人才能用")
     params = _params(program, action, rest)

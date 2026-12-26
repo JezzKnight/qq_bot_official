@@ -40,7 +40,7 @@ HELP_TEXT = """能用这些指令
 /balance 查看 DeepSeek 余额
 /model [模型名] 查看或切换模型
 /whoami 查看机器人记录的你的信息
-/pc 操作自己绑定的电脑
+/pc 操作自己绑定的电脑（/pc ai <一句话> 让电脑上的 AI 操作）
 /reboot 重启机器人（仅管理员）"""
 
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
