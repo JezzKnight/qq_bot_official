@@ -98,11 +98,13 @@ class _Link:
     )
     cancels: list[tuple[Identity, str]] = field(default_factory=list)
     cancelled: bool = False
+    programs: dict[int, tuple[ProgramInfo, ...]] = field(default_factory=dict)
 
     def session(self, device_id: int) -> SessionView | None:
         if device_id not in self.online:
             return None
-        return SessionView((PROGRAM,), 0.0, device_id in self.screenshot)
+        programs = self.programs.get(device_id, (PROGRAM,))
+        return SessionView(programs, 0.0, device_id in self.screenshot)
 
     async def claim(self, code, ticket) -> ClaimResult:
         self.claims.append((code, ticket.identity, ticket.origin_msg_id))
@@ -675,6 +677,233 @@ async def test_shot_failures(db, failure, text) -> None:
     device = await _device(db)
     link = _Link(online={device.id}, screenshot={device.id}, failure=failure)
     assert await _Chat(db, link).send("shot") == text
+
+
+# ── 通用程序：即时动作与开着的状态 ─────────────────────────
+
+LAUNCH = ActionInfo(
+    name="start", title="启动", description="", default=True, instant=True
+)
+CLOSE = ActionInfo(
+    name="close", title="关闭", description="关掉它", default=False, instant=True
+)
+AALC = ProgramInfo(name="aalc", title="AALC", ready=True, note="", actions=[START])
+
+
+def _app(
+    *,
+    running: bool | None = False,
+    opened_by: tuple[int, ...] = (),
+    close: bool = True,
+) -> ProgramInfo:
+    return ProgramInfo(
+        name="process",
+        title="Limbus",
+        ready=True,
+        note="",
+        actions=[LAUNCH, CLOSE] if close else [LAUNCH],
+        running=running,
+        opened_by=list(opened_by),
+    )
+
+
+async def _pc(pool, *programs: ProgramInfo) -> tuple[store.Device, _Link]:
+    device = await _device(pool)
+    return device, _Link(online={device.id}, programs={device.id: programs})
+
+
+async def test_instant_run_writes_no_job(db) -> None:
+    device, link = await _pc(db, _app())
+    link.result = RunResult(job_id="x", accepted=True, message="已启动")
+    chat = _Chat(db, link)
+    assert await chat.send("run process", message_id="same") == "台式机 Limbus 已启动"
+    ((binding, message),) = link.runs
+    assert message.binding_id == binding.id
+    assert message.job_id == store.job_id_for(ALICE.bot_id, "same")
+    assert (message.program, message.action) == ("process", "start")
+    assert await _job_count(db) == 0
+    assert await chat.send("run process", message_id="same") == ""
+    assert len(link.runs) == 1
+    assert device.id == binding.device.id
+
+
+@pytest.mark.parametrize("who", [ALICE_G1, ALICE_G2], ids=["mine", "others"])
+async def test_instant_run_ignores_busy(db, who) -> None:
+    device = await _device(db, "台式机", ALICE_G1, ALICE_G2)
+    link = _Link(online={device.id}, programs={device.id: (_app(), AALC)})
+    chat = _Chat(db, link)
+    await chat.send("run aalc", ALICE_G1, message_id="first")
+    job_id = store.job_id_for(ALICE.bot_id, "first")
+    await _apply(db, device, job_id, 1, JobState.RUNNING)
+    await chat.send("run process", who)
+    assert [m.program for _, m in link.runs] == ["aalc", "process"]
+    busy = await chat.send("run aalc", who)
+    assert "正在跑" in busy or "正在执行其他任务" in busy
+    assert len(link.runs) == 2
+    assert await _job_count(db) == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "failure", "result", "text"),
+    [
+        (
+            "run process",
+            None,
+            RunResult(job_id="x", accepted=False, message="没找到程序"),
+            "台式机 Limbus 没找到程序",
+        ),
+        (
+            "run process",
+            None,
+            RunResult(job_id="x", accepted=False, message=""),
+            "台式机 没有接受这个任务",
+        ),
+        ("run process", DeviceTimeout(), None, "台式机 没有回应 稍后发 /pc 看结果"),
+        (
+            "run process",
+            BindingRevoked(),
+            None,
+            "台式机 已经解绑 刚才的程序可能已经启动",
+        ),
+        ("stop process", BindingRevoked(), None, "台式机 已经解绑"),
+        ("run process", DeviceOffline(), None, "台式机 不在线"),
+        ("stop process", DeviceOffline(), None, "台式机 不在线"),
+    ],
+)
+async def test_instant_failures_write_no_job(db, args, failure, result, text) -> None:
+    _, link = await _pc(db, _app())
+    link.failure, link.result = failure, result
+    reply = await _Chat(db, link).send(args)
+    if isinstance(failure, DeviceOffline):
+        assert reply.startswith(text)
+    else:
+        assert reply == text
+    assert await _job_count(db) == 0
+
+
+@pytest.mark.parametrize("running", [True, False, None])
+async def test_status_lists_open_programs(db, running) -> None:
+    _, link = await _pc(db, _app(running=running))
+    line = "  开着 process\n" if running else ""
+    assert await _Chat(db, link).send("") == (f"台式机 在线\n{line}  可用程序 process")
+
+
+@pytest.mark.parametrize(
+    ("owners", "visible"),
+    [("none", True), ("mine", True), ("other", False), ("both", False)],
+)
+async def test_status_hides_programs_opened_by_others(db, owners, visible) -> None:
+    device = await _device(db, "台式机", ALICE_G1, ALICE_G2)
+    [mine] = await store.list_bindings(db, ALICE_G1)
+    [other] = await store.list_bindings(db, ALICE_G2)
+    opened_by = {
+        "none": (),
+        "mine": (mine.id,),
+        "other": (other.id,),
+        "both": (mine.id, other.id),
+    }[owners]
+    link = _Link(
+        online={device.id},
+        programs={device.id: (_app(running=True, opened_by=opened_by),)},
+    )
+    chat = _Chat(db, link)
+    seen = await chat.send("", ALICE_G1)
+    stop = await chat.send("stop", ALICE_G1)
+    link.programs[device.id] = (_app(running=False),)
+    closed = await chat.send("", ALICE_G1)
+    if visible:
+        assert "  开着 process" in seen
+        assert stop == plain_text(
+            "现在没有在跑的任务 开着的有 process 要关就发 /pc stop <程序>"
+        )
+    else:
+        assert seen == closed
+        assert stop == NO_JOB
+
+
+async def test_status_of_offline_device_has_no_open_line(db) -> None:
+    _, link = await _pc(db, _app(running=True))
+    link.online = set()
+    assert "开着" not in await _Chat(db, link).send("")
+
+
+@pytest.mark.parametrize("running", [True, False, None])
+async def test_stop_program_sends_close(db, running) -> None:
+    _, link = await _pc(db, _app(running=running))
+    link.result = RunResult(job_id="x", accepted=True, message="已关闭")
+    chat = _Chat(db, link)
+    text = await chat.send("stop Limbus", message_id="c")
+    assert text == "台式机 Limbus 已关闭"
+    ((binding, message),) = link.runs
+    assert (message.program, message.action, message.params) == ("process", "close", {})
+    assert message.binding_id == binding.id
+    assert await chat.send("stop Limbus", message_id="c") == ""
+    assert len(link.runs) == 1
+    assert link.stops == []
+    assert await _job_count(db) == 0
+
+
+@pytest.mark.parametrize("word", ["demo", "示例任务"])
+async def test_stop_program_prefers_own_job(db, word) -> None:
+    _, link = await _pc(db, PROGRAM, _app(running=True))
+    chat = _Chat(db, link)
+    await chat.send("run demo", message_id="first")
+    link.runs.clear()
+    assert await chat.send(f"stop {word}", message_id="s") == (
+        "已让 台式机 停止 示例任务"
+    )
+    assert len(link.stops) == 1
+    # 同一条消息重复到达：任务结束后也不能变成关闭程序
+    assert await chat.send(f"stop {word}", message_id="s") == ""
+    assert len(link.stops) == 1
+    assert link.runs == []
+
+
+async def test_stop_program_without_close(db) -> None:
+    _, link = await _pc(db, _app(running=True, close=False), AALC)
+    chat = _Chat(db, link)
+    assert await chat.send("stop process") == (
+        "台式机 没有开启远程关闭 Limbus 要在电脑客户端里勾选"
+    )
+    assert await chat.send("stop aalc") == NO_JOB
+    assert await chat.send("stop xx") == "没有 xx 这个程序"
+    assert await chat.send("stop process aalc") == "一次只能关一个程序"
+    assert link.runs == link.stops == []
+
+
+async def test_stop_program_of_other_identity_job(db) -> None:
+    device = await _device(db, "台式机", ALICE_G1, ALICE_G2)
+    link = _Link(online={device.id}, programs={device.id: (AALC,)})
+    chat = _Chat(db, link)
+    await chat.send("run aalc", ALICE_G1, message_id="first")
+    job_id = store.job_id_for(ALICE.bot_id, "first")
+    await _apply(db, device, job_id, 1, JobState.RUNNING)
+    assert await chat.send("stop aalc", ALICE_G2) == NOT_YOUR_JOB
+    assert link.stops == []
+
+
+async def test_stop_program_on_two_computers(db) -> None:
+    first = await _device(db)
+    second = await _device(db, "笔记本")
+    link = _Link()
+    chat = _Chat(db, link)
+    assert (await chat.send("stop process")).count("不在线") == 2
+    link.online = {first.id, second.id}
+    link.programs = {first.id: (_app(),), second.id: (_app(),)}
+    assert await chat.send("stop process") == (
+        "你有 2 台电脑有 Limbus 台式机 笔记本 在指令后面加 @电脑名"
+    )
+    assert link.runs == []
+    await chat.send("stop process @笔记本")
+    link.programs[first.id] = (_app(running=True),)
+    await chat.send("stop process")
+    assert [b.device.id for b, _ in link.runs] == [second.id, first.id]
+
+
+async def test_help_of_close_action(db) -> None:
+    _, link = await _pc(db, _app())
+    text = await _Chat(db, link).send("help process")
+    assert "关闭 关掉它\n用法 /pc stop process" in text
 
 
 # ── 隔离：真实连接服务 + TLS ─────────────────────────────

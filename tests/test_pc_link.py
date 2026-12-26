@@ -265,6 +265,7 @@ def _run(job_id: str, binding: store.Binding) -> Run:
         params={},
         expires_at=1e10,
         source=_source(binding),
+        binding_id=binding.id,
     )
 
 

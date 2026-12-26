@@ -44,6 +44,8 @@ MAX_BINDINGS = 20
 REGISTER_LIMITED = "register_limited"
 # run_result.code：电脑上已有任务在跑
 BUSY_CODE = "busy"
+# 约定的动作名：/pc stop <程序> 调用它
+CLOSE_ACTION = "close"
 
 MAX_NAME_LENGTH = 16
 MAX_PROGRAMS = 50
@@ -205,6 +207,8 @@ class ActionInfo(_Model):
     title: Title
     description: str
     default: bool
+    # 做完即返回：不占任务位置，服务端不写任务记录
+    instant: bool = False
     params: list[ParamSpec] = Field(default_factory=list, max_length=MAX_PARAMS)
 
 
@@ -214,6 +218,10 @@ class ProgramInfo(_Model):
     ready: bool
     note: Annotated[str, AfterValidator(_clip_note)]
     actions: list[ActionInfo] = Field(default_factory=list, max_length=MAX_ACTIONS)
+    # None：不支持识别，或这次没查出来
+    running: bool | None = None
+    # 由哪些绑定启动；空表示手动打开。不设上限：校验失败会断开连接
+    opened_by: list[BindingId] = Field(default_factory=list)
 
 
 def _check_unique_programs(programs: list[ProgramInfo]) -> list[ProgramInfo]:
@@ -448,6 +456,8 @@ class Run(_Model):
     params: ActionParams
     expires_at: Timestamp
     source: Source
+    # 下发指令的绑定；客户端关闭程序前核对
+    binding_id: BindingId
 
 
 class Stop(_Model):

@@ -44,7 +44,15 @@ from qq_bot.pc.notify import (
     result_text,
     utc_now,
 )
-from qq_bot.pc.protocol import BUSY_CODE, BindingKind, JobState, Run, Shot, Source
+from qq_bot.pc.protocol import (
+    BUSY_CODE,
+    CLOSE_ACTION,
+    BindingKind,
+    JobState,
+    Run,
+    Shot,
+    Source,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -77,7 +85,7 @@ HELP_TEXT = """电脑操作指令
 /pc 看电脑和任务状态
 /pc bind <配对码> 绑定电脑
 /pc run <程序> [动作] [参数=值] [@电脑]
-/pc stop [@电脑]
+/pc stop [程序] [@电脑] 停任务或关掉程序
 /pc shot [@电脑] 看当前屏幕 要先在电脑客户端里开启
 /pc unbind <电脑>
 /pc help [程序]"""
@@ -170,6 +178,18 @@ def _source(identity: Identity) -> Source:
     return Source(kind=identity.kind, tail=identity.tail)
 
 
+def _run_message(binding: store.Binding, job_id: str, resolved: ResolvedAction) -> Run:
+    return Run(
+        job_id=job_id,
+        program=resolved.program.name,
+        action=resolved.action.name,
+        params=resolved.params,
+        expires_at=time.time() + RUN_TTL_SECONDS,
+        source=_source(binding.identity),
+        binding_id=binding.id,
+    )
+
+
 def _revoked(device: store.Device) -> str:
     return f"{device.name} 已经解绑"
 
@@ -215,6 +235,9 @@ def _usage(program: ProgramInfo, device_name: str) -> list[str]:
             lines.append(f"{action.title} 需要更新机器人")
             continue
         lines.append(f"{action.title} {action.description}".rstrip())
+        if action.instant and action.name == CLOSE_ACTION:
+            lines.append(f"用法 /pc stop {program.name}")
+            continue
         usage = ["用法 /pc run", program.name]
         if not action.default and len(program.actions) > 1:
             usage.append(action.name)
@@ -296,7 +319,7 @@ class PcService:
         if command == "run":
             return await self._run(request, rest, parsed.device)
         if command == "stop":
-            return await self._stop(identity, parsed.device)
+            return await self._stop(request, rest, parsed.device)
         if command == "shot":
             return await self._shot(request, parsed.device)
         if command == "unbind":
@@ -325,7 +348,7 @@ class PcService:
         result = await self._link.claim("".join(words), ticket)
         return _claim_text(result, request.identity)
 
-    async def _status(  # noqa: C901
+    async def _status(  # noqa: C901, PLR0912
         self, identity: Identity, name: str | None
     ) -> str:
         bindings = await store.list_bindings(self._pool, identity)
@@ -346,6 +369,10 @@ class PcService:
             else:
                 lines.append(f"{device.name} 在线")
             job = jobs.get(binding.id)
+            if session is not None:
+                opened = _names(tuple(self._opened(session, binding)))
+                if opened:
+                    lines.append(f"  开着 {opened}")
             if await self._busy_elsewhere(binding):
                 # 别的身份的任务：只说有，不说是什么
                 lines.append("  正在执行其他任务")
@@ -375,12 +402,6 @@ class PcService:
         session = self._link.session(device.id)
         if session is None:
             return self._offline(device)
-        job = (await self._latest(identity)).get(binding.id)
-        if job is not None and job.state is JobState.RUNNING:
-            elapsed = format_duration(self._clock() - job.created_at)
-            return f"{device.name} 正在跑 {job.title} 已经 {elapsed} 要停就发 /pc stop"
-        if await self._busy_elsewhere(binding):
-            return _other_job(device)
         if words and find_program(session.programs, words[0]) is None:
             usable = _names(session.programs)
             if not usable:
@@ -389,7 +410,52 @@ class PcService:
         resolved = resolve(session.programs, words)
         if isinstance(resolved, ActionError):
             return resolved.message
+        if resolved.action.instant:
+            if self._seen(request):
+                return ""
+            return await self._instant(request, binding, resolved)
+        busy = await self._busy_text(binding)
+        if busy is not None:
+            return busy
         return await self._launch(binding, job_id, request.message_id, resolved)
+
+    async def _busy_text(self, binding: store.Binding) -> str | None:
+        """这台电脑不能再接任务时给用户的一句话。"""
+        device = binding.device
+        job = (await self._latest(binding.identity)).get(binding.id)
+        if job is not None and job.state is JobState.RUNNING:
+            elapsed = format_duration(self._clock() - job.created_at)
+            return f"{device.name} 正在跑 {job.title} 已经 {elapsed} 要停就发 /pc stop"
+        if await self._busy_elsewhere(binding):
+            return _other_job(device)
+        return None
+
+    async def _instant(  # noqa: PLR0911
+        self,
+        request: PcRequest,
+        binding: store.Binding,
+        resolved: ResolvedAction,
+    ) -> str:
+        """即时动作：下发后直接回结果，不写任务记录。去重由调用方做。"""
+        program, action = resolved.program, resolved.action
+        device = binding.device
+        job_id = store.job_id_for(request.identity.bot_id, request.message_id)
+        message = _run_message(binding, job_id, resolved)
+        try:
+            result = await self._link.run(binding, message)
+        except DeviceOffline:
+            return self._offline(device)
+        except DeviceTimeout:
+            return f"{device.name} 没有回应 稍后发 /pc 看结果"
+        except BindingRevoked:
+            if action.name == CLOSE_ACTION:
+                return _revoked(device)
+            return f"{_revoked(device)} 刚才的程序可能已经启动"
+        if result.message:
+            return f"{device.name} {program.title} {result.message}"
+        if not result.accepted:
+            return f"{device.name} 没有接受这个任务"
+        return f"{device.name} {program.title} {action.title}完成"
 
     async def _launch(  # noqa: PLR0911
         self,
@@ -416,14 +482,7 @@ class PcService:
             return ""
         if created is store.JobCreation.REVOKED:
             return _revoked(device)
-        message = Run(
-            job_id=job_id,
-            program=program.name,
-            action=action.name,
-            params=resolved.params,
-            expires_at=time.time() + RUN_TTL_SECONDS,
-            source=_source(binding.identity),
-        )
+        message = _run_message(binding, job_id, resolved)
         try:
             result = await self._link.run(binding, message)
         except DeviceOffline:
@@ -441,9 +500,10 @@ class PcService:
         text = f"{device.name} 开始 {program.title} 完事叫你"
         return f"{text}\n{result.message}" if result.message else text
 
-    async def _stop(  # noqa: C901, PLR0911
-        self, identity: Identity, name: str | None
+    async def _stop(  # noqa: PLR0911
+        self, request: PcRequest, words: list[str], name: str | None
     ) -> str:
+        identity = request.identity
         bindings = await store.list_bindings(self._pool, identity)
         if not bindings:
             return NOT_BOUND
@@ -452,18 +512,27 @@ class PcService:
             if isinstance(found, ActionError):
                 return found.message
             bindings = [found]
+        if len(words) > 1:
+            return "一次只能关一个程序"
         # 能停的任务只从本身份的记录里挑
         jobs = {
             binding_id: job
             for binding_id, job in (await self._latest(identity)).items()
             if not job.state.is_terminal
         }
+        if words:
+            # 任务停掉后同一条消息再到达，不能接着变成关闭程序
+            if self._seen(request):
+                return ""
+            return await self._stop_program(request, bindings, jobs, words[0])
         busy = [binding for binding in bindings if binding.id in jobs]
-        if not busy:
-            for binding in bindings:
-                if await self._busy_elsewhere(binding):
-                    return NOT_YOUR_JOB
-            return NO_JOB
+        if busy:
+            return await self._stop_job(busy, jobs)
+        return await self._nothing_to_stop(bindings)
+
+    async def _stop_job(
+        self, busy: list[store.Binding], jobs: dict[int, store.Job]
+    ) -> str:
         if len(busy) > 1:
             names = " ".join(binding.device.name for binding in busy)
             return f"你有 {len(busy)} 台电脑在跑任务 {names} 在指令后面加 @电脑名"
@@ -478,6 +547,90 @@ class PcService:
         except BindingRevoked:
             return _revoked(device)
         return f"已让 {device.name} 停止 {job.title}"
+
+    async def _nothing_to_stop(self, bindings: list[store.Binding]) -> str:
+        for binding in bindings:
+            if await self._busy_elsewhere(binding):
+                return NOT_YOUR_JOB
+        opened: dict[str, None] = {}
+        for binding in bindings:
+            session = self._link.session(binding.device.id)
+            if session is not None:
+                opened.update(
+                    dict.fromkeys(p.name for p in self._opened(session, binding))
+                )
+        if not opened:
+            return NO_JOB
+        return f"{NO_JOB} 开着的有 {' '.join(opened)} 要关就发 /pc stop <程序>"
+
+    async def _stop_program(  # noqa: C901, PLR0911
+        self,
+        request: PcRequest,
+        bindings: list[store.Binding],
+        jobs: dict[int, store.Job],
+        word: str,
+    ) -> str:
+        """先停本身份的同名任务，否则关掉在线电脑上开着的程序。"""
+        key = word.casefold()
+        busy = [
+            binding
+            for binding in bindings
+            if (job := jobs.get(binding.id)) is not None
+            and key in (job.program.casefold(), job.title.casefold())
+        ]
+        if busy:
+            return await self._stop_job(busy, jobs)
+        online: list[tuple[store.Binding, SessionView, ProgramInfo]] = []
+        connected = False
+        for binding in bindings:
+            session = self._link.session(binding.device.id)
+            if session is None:
+                continue
+            connected = True
+            program = find_program(session.programs, word)
+            if program is not None:
+                online.append((binding, session, program))
+        if not connected:
+            return "\n".join(self._offline(b.device) for b in bindings)
+        if not online:
+            return f"没有 {word} 这个程序"
+        if len(online) > 1:
+            opened = [
+                item
+                for item in online
+                if any(p.name == item[2].name for p in self._opened(item[1], item[0]))
+            ]
+            if len(opened) != 1:
+                names = " ".join(item[0].device.name for item in online)
+                return (
+                    f"你有 {len(online)} 台电脑有 {online[0][2].title} {names}"
+                    " 在指令后面加 @电脑名"
+                )
+            online = opened
+        [(binding, _, program)] = online
+        # 不看手里的状态：它可能晚 10 秒，由客户端现场判断
+        for action in program.actions:
+            if action.instant and action.name == CLOSE_ACTION:
+                resolved = ResolvedAction(program, action, {})
+                return await self._instant(request, binding, resolved)
+        if program.running is not None:
+            return (
+                f"{binding.device.name} 没有开启远程关闭 {program.title}"
+                " 要在电脑客户端里勾选"
+            )
+        if await self._busy_elsewhere(binding):
+            return NOT_YOUR_JOB
+        return NO_JOB
+
+    def _opened(
+        self, session: SessionView, binding: store.Binding
+    ) -> list[ProgramInfo]:
+        """本会话能看到的开着的程序：别的绑定启动过的一律不算。"""
+        return [
+            program
+            for program in session.programs
+            if program.running and set(program.opened_by) <= {binding.id}
+        ]
 
     async def _shot(  # noqa: PLR0911
         self, request: PcRequest, name: str | None

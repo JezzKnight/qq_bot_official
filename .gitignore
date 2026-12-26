@@ -169,3 +169,6 @@ backup/
 # 本机 Docker Compose 配置。仓库提供 docker-compose.example.yaml。
 /docker-compose.yaml
 /docker-compose.yml
+
+# 本地临时文件
+.tmp/

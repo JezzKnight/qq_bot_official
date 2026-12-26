@@ -95,6 +95,7 @@ SERVER_MESSAGES = [
         params={"keep": 1, "flag": True, "mode": "full"},
         expires_at=1030.0,
         source=SOURCE,
+        binding_id=3,
     ),
     p.Stop(job_id="j1", source=SOURCE),
     p.Shot(request_id="r", expires_at=1030.0, source=SOURCE),
@@ -279,3 +280,29 @@ def test_free_text_fields_are_bounded() -> None:
 def test_device_name_cannot_contain_at(name) -> None:
     with pytest.raises(ValueError, match="电脑名不能含 @"):
         p.Register(protocol=2, name=name, client_version="1")
+
+
+def test_program_status_fields_default_and_roundtrip() -> None:
+    action = p.ActionInfo(name="start", title="启动", description="", default=True)
+    program = p.ProgramInfo(name="x", title="X", ready=True, note="")
+    assert (action.instant, program.running, program.opened_by) == (False, None, [])
+    full = program.model_copy(
+        update={
+            "running": True,
+            "opened_by": [3, 4],
+            "actions": [action.model_copy(update={"instant": True})],
+        }
+    )
+    parsed = p.parse_client_message(p.Programs(programs=[full]).model_dump_json())
+    assert parsed == p.Programs(programs=[full])
+    assert p.CLOSE_ACTION == "close"
+
+
+def test_run_requires_binding_id() -> None:
+    frame = (
+        '{"type": "run", "job_id": "j", "program": "x", "action": "a",'
+        ' "params": {}, "expires_at": 1,'
+        ' "source": {"kind": "private", "tail": "a"}}'
+    )
+    with pytest.raises(p.ProtocolError, match="binding_id"):
+        p.parse_server_message(frame)
