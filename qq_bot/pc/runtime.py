@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     import asyncpg
 
     from qq_bot.pc import store
+    from qq_bot.pc.approval import PendingApproval
     from qq_bot.pc.binding import PairTicket
     from qq_bot.pc.config import PcConfig
     from qq_bot.pc.link import BindOutcome
@@ -59,6 +60,10 @@ class _Events:
         self, ticket: PairTicket, device_name: str, outcome: BindOutcome
     ) -> None:
         await self._notifier.bind_settled(ticket, device_name, outcome)
+
+    async def approval_requested(self, pending: PendingApproval) -> bool:  # noqa: ARG002
+        # 还没有发询问的通道：一律按没问到处理，不会放行
+        return False
 
 
 class PcRuntime:

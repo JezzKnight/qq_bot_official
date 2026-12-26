@@ -5,8 +5,10 @@
 - ``_current`` 每台设备只有一个当前会话，新连接鉴权成功就替换旧的。
 - 会话处理消息时，每次 ``await`` 之后若要改共享状态，先确认自己仍是当前会话。
 - 每台设备一把锁，保护“读写 pc_bindings + 会话里的绑定集合 + 下发 bindings”。
-- 下发只经 ``run`` / ``stop`` / ``shot``：只接收 ``Binding``，写帧前同步核对
-  它仍然有效。
+- 下发只经 ``run`` / ``stop`` / ``shot`` / ``answer``：只接收 ``Binding``，写帧前
+  同步核对它仍然有效。唯一例外是服务端自己答的 ``undeliverable``，只发给提问
+  的那条连接，不产生任何权限。
+- 待回答的询问在 ``ApprovalBook`` 里，断线、解绑、任务结束、停止时作废。
 - 消费配对码、替换配对状态都在没有 ``await`` 的一段里完成。
 - 写库超时、取消或出错时结果不明（可能已经提交），在独立任务里持设备锁
   重读库，让内存和通知以库为准。
@@ -33,6 +35,7 @@ from websockets.protocol import State
 
 from qq_bot.pc import store
 from qq_bot.pc.admission import Gate, RateLimit, RegisterLimit, gated_connection_class
+from qq_bot.pc.approval import ApprovalBook
 from qq_bot.pc.binding import (
     CONFIRM_TTL,
     PAIR_CODE_TTL,
@@ -49,9 +52,14 @@ from qq_bot.pc.protocol import (
     MAX_FRAME_BYTES,
     REGISTER_LIMITED,
     SUPPORTED_PROTOCOLS,
+    ApprovalCancel,
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalResult,
     Auth,
     BindConfirm,
     BindingInfo,
+    BindingKind,
     Bindings,
     BindPending,
     BindResult,
@@ -89,6 +97,7 @@ if TYPE_CHECKING:
     import asyncpg
     from websockets.http11 import Request, Response
 
+    from qq_bot.pc.approval import PendingApproval
     from qq_bot.pc.binding import Identity
     from qq_bot.pc.cert import ServerIdentity
     from qq_bot.pc.config import PcConfig
@@ -217,6 +226,10 @@ class LinkEvents(Protocol):
         self, ticket: PairTicket, device_name: str, outcome: BindOutcome
     ) -> None:
         """``claim`` 返回 ``PENDING`` 之后的结局，最多一次。"""
+        ...
+
+    async def approval_requested(self, pending: PendingApproval) -> bool:
+        """把询问发给任务所属的会话；False 表示没有问到。"""
         ...
 
 
@@ -358,6 +371,7 @@ class PcLink:
         self._auth_rates: dict[int, RateLimit] = {}
         # 解除过的绑定号（不会复用）：挡住手里还拿着旧 Binding 的调用
         self._revoked: set[int] = set()
+        self._approvals = ApprovalBook()
         self._tasks: set[asyncio.Task[None]] = set()
 
     # ── 生命周期 ──────────────────────────────────────────
@@ -421,6 +435,7 @@ class PcLink:
         await server.wait_closed()
         for session in list(self._current.values()):
             self._retire(session)
+            self._approvals.drop_device(session.device_id)
         self._current.clear()
         tasks = list(self._tasks)
         for task in tasks:
@@ -603,6 +618,7 @@ class PcLink:
             self._require(session, binding)
             if job is None or job.binding_id != binding.id:
                 raise ForeignJob
+            self._approvals.drop_job(job_id)
             await _send(
                 session.ws, Stop(job_id=job_id, source=_source(binding.identity))
             )
@@ -613,6 +629,97 @@ class PcLink:
             raise DeviceOffline from None
         except asyncio.TimeoutError:
             raise DeviceTimeout from None
+
+    async def answer(self, binding: store.Binding, result: ApprovalResult) -> None:
+        """把用户的回答发给电脑；``result`` 要来自 ``take_approval``。"""
+        session = self._reachable(binding)
+
+        async def send() -> None:
+            # 与写帧之间不能有 await
+            self._require(session, binding)
+            await _send(session.ws, result)
+
+        try:
+            await asyncio.wait_for(send(), self._limits.handle_timeout)
+        except ConnectionClosed:
+            raise DeviceOffline from None
+        except asyncio.TimeoutError:
+            raise DeviceTimeout from None
+
+    def take_approval(self, identity: Identity, code: str) -> PendingApproval | None:
+        """发起人回答时取走询问，用一次即失效。"""
+        return self._approvals.take(identity, code)
+
+    def pending_approval(self, binding_id: int) -> PendingApproval | None:
+        return self._approvals.pending(binding_id)
+
+    # ── 授权询问 ──────────────────────────────────────────
+
+    async def _ask(self, session: _Session, request: ApprovalRequest) -> None:
+        if not _storable(request.request_id):
+            logger.info("设备 %d 的询问编号不合法，忽略", session.device_id)
+            return
+        job = None
+        if _storable(request.job_id):
+            job = await store.get_job(self._pool, request.job_id)
+        # 到记下询问为止不能有 await
+        if not self._is_current(session):
+            return
+        current = self._approvals.device_pending(session.device_id)
+        if current is not None and current.request_id == request.request_id:
+            return  # 同一询问重复到达
+        binding = None
+        if job is not None and job.device_id == session.device_id:
+            binding = session.bindings.get(job.binding_id)
+        pending = None
+        if job is not None and binding is not None and not job.state.is_terminal:
+            pending = self._approvals.open(job, binding, request)
+        if pending is None:
+            await self._undeliverable(
+                session, request.request_id, request.job_id, binding
+            )
+            return
+        # 发 QQ 消息可能很慢，不占连接的消息处理时限
+        self._spawn(self._deliver_approval(session, pending))
+
+    async def _deliver_approval(
+        self, session: _Session, pending: PendingApproval
+    ) -> None:
+        delivered = False
+        try:
+            delivered = await self._events.approval_requested(pending)
+        except Exception as error:  # noqa: BLE001
+            logger.error("授权询问发送失败: %s", type(error).__name__)  # noqa: TRY400
+        # 期间已被回答或作废的不用再管
+        if not delivered and self._approvals.cancel(
+            pending.device_id, pending.request_id
+        ):
+            await self._undeliverable(
+                session, pending.request_id, pending.job_id, pending.binding
+            )
+
+    async def _undeliverable(
+        self,
+        session: _Session,
+        request_id: str,
+        job_id: str,
+        binding: store.Binding | None,
+    ) -> None:
+        """``binding`` 为 None 时不带任何身份，别人的尾号不能发给这台电脑。"""
+        source = (
+            Source(kind=BindingKind.PRIVATE, tail="")
+            if binding is None
+            else _source(binding.identity)
+        )
+        await self._send_quietly(
+            session,
+            ApprovalResult(
+                request_id=request_id,
+                job_id=job_id,
+                decision=ApprovalDecision.UNDELIVERABLE,
+                source=source,
+            ),
+        )
 
     # ── 绑定与配对状态 ────────────────────────────────────
 
@@ -635,6 +742,7 @@ class PcLink:
     def _revoke(self, device_id: int, binding_id: int) -> _Session | None:
         """库里删掉之后调用；返回需要下发新列表的会话。"""
         self._revoked.add(binding_id)
+        self._approvals.drop_binding(binding_id)
         session = self._current.get(device_id)
         if session is not None:
             session.bindings.pop(binding_id, None)
@@ -1036,6 +1144,7 @@ class PcLink:
         self._current[device.id] = session
         self._gate.leave(ws)
         if previous is not None:
+            self._approvals.drop_device(device.id)
             self._retire(previous)
             self._spawn(previous.ws.close(CloseCode.REPLACED))
         try:
@@ -1056,6 +1165,8 @@ class PcLink:
         if not self._is_current(session):
             return
         del self._current[session.device_id]
+        # 只在仍是当前会话时作废：被顶掉的旧连接收尾不能带走新连接的询问
+        self._approvals.drop_device(session.device_id)
         logger.info("设备 %d 已断开", session.device_id)
         try:
             await asyncio.wait_for(
@@ -1100,9 +1211,9 @@ class PcLink:
         elif isinstance(message, RunResult):
             await self._run_result(session, message)
         elif isinstance(message, ShotError):
-            pending = session.shot
-            if pending is not None and pending.request_id == message.request_id:
-                pending.finish(ShotRefused(message.message))
+            self._shot_error(session, message)
+        elif isinstance(message, ApprovalRequest | ApprovalCancel):
+            await self._approval(session, message)
         elif isinstance(message, PairRequest | BindConfirm | Unbind):
             await self._pairing(session, message)
         elif isinstance(message, Event):
@@ -1110,6 +1221,19 @@ class PcLink:
         elif isinstance(message, Auth | Register):
             msg = f"鉴权后收到 {message.type}"
             raise ProtocolError(msg)
+
+    def _shot_error(self, session: _Session, message: ShotError) -> None:
+        pending = session.shot
+        if pending is not None and pending.request_id == message.request_id:
+            pending.finish(ShotRefused(message.message))
+
+    async def _approval(
+        self, session: _Session, message: ApprovalRequest | ApprovalCancel
+    ) -> None:
+        if isinstance(message, ApprovalRequest):
+            await self._ask(session, message)
+        else:
+            self._approvals.cancel(session.device_id, message.request_id)
 
     async def _pairing(
         self, session: _Session, message: PairRequest | BindConfirm | Unbind
@@ -1135,7 +1259,7 @@ class PcLink:
         known = {r.job_id for r in message.jobs if _storable(r.job_id)}
         synced_at = session.ws.loop.time()
         for job in await store.close_missing_jobs(self._pool, session.device_id, known):
-            self._spawn(self._events.job_finished(job))
+            self._finished(job)
         # 对账完才算在线，下发不会和补报交叉
         session.synced = True
         self._spawn(self._recheck(session, known, synced_at))
@@ -1160,7 +1284,7 @@ class PcLink:
             self._limits.handle_timeout,
         )
         for job in jobs:
-            self._spawn(self._events.job_finished(job))
+            self._finished(job)
 
     async def _report(self, session: _Session, report: JobReport) -> None:
         if report.attachments:
@@ -1170,10 +1294,15 @@ class PcLink:
             job = await store.apply_report(self._pool, session.device_id, report)
         # 先安排回报：之后发确认失败时，这个任务不会再从 apply_report 返回
         if job is not None and job.state.is_terminal:
-            self._spawn(self._events.job_finished(job))
+            self._finished(job)
         # 终态一律确认（旧序号、别人的任务号也一样），回应里不含任何库内信息
         if report.state.is_terminal:
             await _send(session.ws, JobAck(job_id=report.job_id, seq=report.seq))
+
+    def _finished(self, job: store.Job) -> None:
+        """任务刚进入终态。"""
+        self._approvals.drop_job(job.id)
+        self._spawn(self._events.job_finished(job))
 
     async def _run_result(self, session: _Session, result: RunResult) -> None:
         # 超时之后才到的拒绝也要落库；reject_job 只改本设备的 pending 任务

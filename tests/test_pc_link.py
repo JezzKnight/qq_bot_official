@@ -14,7 +14,7 @@ import stat
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import pytest
 from websockets.asyncio.client import connect
@@ -70,6 +70,9 @@ from qq_bot.pc.protocol import (
     parse_server_message,
 )
 
+if TYPE_CHECKING:
+    from qq_bot.pc.approval import PendingApproval
+
 ALICE = Identity("bot1", "", "alice-openid")
 BOB = Identity("bot1", "", "bob-openid")
 CAROL = Identity("bot1", "", "carol-openid")
@@ -98,9 +101,18 @@ def _limits(**overrides) -> LinkLimits:
 class _Events:
     finished: list[store.Job] = field(default_factory=list)
     settled: list[tuple[PairTicket, str, BindOutcome]] = field(default_factory=list)
+    asked: list[PendingApproval] = field(default_factory=list)
+    # 询问能不能发出去；给异常则抛出
+    deliverable: bool | Exception = True
 
     async def job_finished(self, job: store.Job) -> None:
         self.finished.append(job)
+
+    async def approval_requested(self, pending: PendingApproval) -> bool:
+        self.asked.append(pending)
+        if isinstance(self.deliverable, Exception):
+            raise self.deliverable
+        return self.deliverable
 
     async def bind_settled(
         self, ticket: PairTicket, device_name: str, outcome: BindOutcome

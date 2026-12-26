@@ -14,6 +14,9 @@ from qq_bot.pc import store
 from qq_bot.pc.binding import Identity, hash_secret
 from qq_bot.pc.config import PcConfig, load_pc_config
 from qq_bot.pc.protocol import (
+    ApprovalDecision,
+    ApprovalRequest,
+    ApprovalResult,
     Attachment,
     Auth,
     Bindings,
@@ -228,3 +231,52 @@ async def test_report_reaches_user_and_extensions_are_ignored(db, tmp_path) -> N
     job = await store.get_job(db, "j1")
     assert job is not None
     assert job.state is JobState.SUCCEEDED
+
+
+async def test_approval_is_never_granted_without_a_way_to_ask(db, tmp_path) -> None:
+    async def pool():
+        return db
+
+    port = _free_port()
+    runtime = PcRuntime(
+        load_config=lambda: _config(tmp_path, port),
+        get_pool=pool,
+        get_bot=lambda _bot_id: None,
+    )
+    device = await store.register_device(db, "台式机", hash_secret("token"))
+    assert device is not None
+    binding = await store.add_binding(db, device.id, ALICE)
+    assert isinstance(binding, store.Binding)
+    await store.create_job(
+        db,
+        store.NewJob("j1", device.id, binding.id, "ai", "AI 操作", "ask", {}, "m"),
+    )
+    await runtime.start()
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        async with connect(
+            f"wss://127.0.0.1:{port}/pc/link",
+            ssl=context,
+            compression=None,
+            proxy=None,
+        ) as ws:
+            auth = Auth(
+                protocol=2, device_id=device.id, token="token", client_version="t"
+            )
+            await ws.send(auth.model_dump_json())
+            for expected in (Ready, Bindings):
+                raw = await asyncio.wait_for(ws.recv(), TIMEOUT)
+                assert isinstance(parse_server_message(raw), expected)
+            await ws.send(Sync(programs=[], jobs=[]).model_dump_json())
+            ask = ApprovalRequest(
+                request_id="q1", job_id="j1", subject="画图", expires_at=1e10
+            )
+            await ws.send(ask.model_dump_json())
+            raw = await asyncio.wait_for(ws.recv(), TIMEOUT)
+            result = parse_server_message(raw)
+            assert isinstance(result, ApprovalResult)
+            assert result.decision is ApprovalDecision.UNDELIVERABLE
+    finally:
+        await asyncio.wait_for(runtime.close(), 30)
