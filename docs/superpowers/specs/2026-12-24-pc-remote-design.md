@@ -224,7 +224,7 @@ class Notifier:
 | type | 字段 |
 |---|---|
 | `ready` | `server_time: float`（Unix 秒），`name: str` |
-| `run` | `job_id: str`，`program: str`，`action: str`，`params: dict[str, bool \| int \| str]`，`expires_at: float`，`source: Source`（18.4） |
+| `run` | `job_id: str`，`program: str`，`action: str`，`params: dict[str, bool \| int \| str]`，`expires_at: float`，`source: Source`（18.4），`binding_id`（下发指令的绑定） |
 | `stop` | `job_id: str`，`source: Source` |
 | `job_ack` | `job_id: str`，`seq: int`，只对终态发送，表示已落库 |
 | `error` | `code: str`，`message: str`，随后关闭连接 |
@@ -233,8 +233,8 @@ class Notifier:
 
 | 结构 | 字段 |
 |---|---|
-| `ProgramInfo` | `name: str`，`title: str`，`ready: bool`，`note: str`（空闲、未找到程序、已手动运行等），`actions: list[ActionInfo]`（只含用户开启的） |
-| `ActionInfo` | `name: str`，`title: str`，`description: str`，`default: bool`，`params: list[ParamSpec]` |
+| `ProgramInfo` | `name: str`，`title: str`，`ready: bool`，`note: str`（空闲、未找到程序、已手动运行等），`actions: list[ActionInfo]`（只含用户开启的），`running: bool \| null`（开着与否，空为不识别或没查出来），`opened_by: list[BindingId]`（由哪些绑定启动，空为手动打开） |
+| `ActionInfo` | `name: str`，`title: str`，`description: str`，`default: bool`，`instant: bool`（做完即返回，不写任务记录），`params: list[ParamSpec]` |
 | `ParamSpec` | `name: str`，`title: str`，`type: str`（`int` / `bool` / `choice`），`required: bool`，`default: bool \| int \| str \| null`，`min: int \| null`，`max: int \| null`，`choices: list[Choice]` |
 | `Choice` | `value: str`，`title: str` |
 | `JobReport` | `job_id: str`，`program: str`，`action: str`，`state: JobState`，`detail: str`，`summary: str`，`seq: int`，`started_at: float`，`finished_at: float \| null`，`attachments: list[Attachment]`（第一版恒为空） |
@@ -433,10 +433,12 @@ async def start(self, params: NoParams) -> Started[H] | Refused: ...
 
 | | 通用程序 `process` | AALC `aalc` |
 |---|---|---|
-| 配置项 | `path` 程序位置（必填）；`args` 启动参数，默认空；`wait` 是否等它结束，默认否；`timeout_minutes` 默认 60，仅等待时有效 | `path` AALC 位置（必填）；`close_game` 跑完关游戏，默认否；`start_timeout_minutes` 默认 5；`timeout_minutes` 默认 240 |
-| 动作 | `start` 启动 | `start` 开始 |
-| 完成条件 | 不等待：启动成功即完成；等待：退出码 0 为成功 | 见第 8 节 |
-| 停止 | 结束它启动的那个进程 | 见 8.4 |
+| 配置项 | `path` 程序位置（必填）；`args` 启动参数，默认空；`run_path` 实际运行的程序，默认空（用 `path`）；`timeout_minutes` 默认 60，仅“启动并等它结束”有效 | `path` AALC 位置（必填）；`close_game` 跑完关游戏，默认否；`start_timeout_minutes` 默认 5；`timeout_minutes` 默认 240 |
+| 动作 | `start` 启动（即时）；`close` 关闭（即时，默认不勾选）；`wait` 启动并等它结束（默认不勾选） | `start` 开始 |
+| 完成条件 | `start`、`close`：做完即返回，不是任务；`wait`：退出码 0 为成功 | 见第 8 节 |
+| 停止 | `wait` 任务结束它启动的那个进程；`close` 结束认定路径相同的全部进程 | 见 8.4 |
+
+启动与运行状态分开的细节见 `2026-12-26-pc-program-status-design.md`。
 
 通用程序用参数数组启动，不经过 shell，工作目录为程序所在目录。它启动的程序**同样有管理员权限**，窗口里会写明。参数只能在电脑上填，不能从 QQ 传入。
 
@@ -547,7 +549,7 @@ async def start(self, params: NoParams) -> Started[H] | Refused: ...
 
 ```
 /pc run <程序> [动作] [参数=值 ...] [@电脑]
-/pc stop [@电脑]        /pc unbind <电脑>
+/pc stop [程序] [@电脑] /pc unbind <电脑>
 /pc shot [@电脑]        /pc bind <配对码>
 /pc    /pc help [程序]
 ```
@@ -575,7 +577,9 @@ async def start(self, params: NoParams) -> Started[H] | Refused: ...
 | 正忙 | `台式机 正在跑 AALC 日常 已经 32 分钟 要停就发 /pc stop` |
 | 无回应 | `台式机 没有回应 稍后发 /pc 看结果` |
 | `/pc stop` | `已让 台式机 停止 AALC 日常`；停止后的说明（如“游戏还开着”）由插件写在结果里 |
-| 没有任务 | `现在没有在跑的任务` |
+| 没有任务 | `现在没有在跑的任务`；有开着的程序时追加名字和关闭方法 |
+| `/pc run <程序>`，即时动作 | `台式机 Limbus 已启动`，之后不另发结果 |
+| `/pc stop <程序>` | 先停本身份的同名任务，否则关闭开着的程序：`台式机 Limbus 已关闭`；其余回复见 `2026-12-26-pc-program-status-design.md` 3.1、3.2 |
 | `/pc unbind <电脑>` | `台式机 已解绑`，有任务时追加 `正在跑的程序不会停 但不会再回报` |
 | `/pc help` 或不认识的子指令 | 指令列表 |
 
@@ -583,6 +587,7 @@ async def start(self, params: NoParams) -> Started[H] | Refused: ...
 
 ```
 台式机 在线
+  开着 steam
   AALC 日常 跑了 1 小时 12 分
   进度 一次战斗 已完成 2 次镜牢
   可用程序 aalc steam
@@ -1089,6 +1094,8 @@ class Identity:
 | P18 | 客户端 `unbind` | 本连接的 `device_id` + `binding_id` | 删除条件带 `device_id`；别的设备的编号视为不存在 |
 | P19 | `bindings` 下发 | 本连接的 `device_id` | 只含本设备的绑定，只含尾号 |
 | P20 | 截图和文字发送 | 触发消息的 `reply` | 不缓存图片，不改发到别的会话 |
+| P21 | `/pc` 显示开着的程序 | P2 的结果 + `opened_by` | 含别的绑定就不显示，也不提示有别的程序开着 |
+| P22 | `/pc stop <程序>` | P2 的结果；`link.run` 核对绑定；客户端核对 `binding_id` | 没开着和无权关回复相同 |
 
 **截图的额外规则**
 
