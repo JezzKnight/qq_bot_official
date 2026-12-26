@@ -727,6 +727,25 @@ async def test_instant_run_writes_no_job(db) -> None:
     assert device.id == binding.device.id
 
 
+async def test_run_without_action_never_closes(db) -> None:
+    only_close = ProgramInfo(
+        name="process",
+        title="Limbus",
+        ready=True,
+        note="",
+        actions=[CLOSE],
+        running=True,
+    )
+    _, link = await _pc(db, only_close)
+    link.result = RunResult(job_id="x", accepted=True, message="")
+    chat = _Chat(db, link)
+    assert await chat.send("run process") == "process 要关掉它请发 /pc stop process"
+    assert link.runs == []
+    assert await chat.send("run process close") == "台式机 Limbus 关闭完成"
+    ((_, message),) = link.runs
+    assert (message.program, message.action) == ("process", "close")
+
+
 @pytest.mark.parametrize("who", [ALICE_G1, ALICE_G2], ids=["mine", "others"])
 async def test_instant_run_ignores_busy(db, who) -> None:
     device = await _device(db, "台式机", ALICE_G1, ALICE_G2)

@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
-from qq_bot.pc.protocol import PARAM_TYPES, ActionParams, ParamValue
+from qq_bot.pc.protocol import CLOSE_ACTION, PARAM_TYPES, ActionParams, ParamValue
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -175,6 +175,9 @@ def resolve(  # noqa: PLR0911
         chosen = _default_action(program)
         if isinstance(chosen, ActionError):
             return chosen
+        # 关闭只能显式点名或走 /pc stop，不能因为“没写动作”被默认选中
+        if chosen.instant and chosen.name == CLOSE_ACTION:
+            return ActionError(f"{program.name} 要关掉它请发 /pc stop {program.name}")
         action = chosen
     if needs_update(action):
         return ActionError(f"{program.name} 的 {action.title} 需要更新机器人才能用")
