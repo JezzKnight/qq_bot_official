@@ -153,22 +153,7 @@ sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' qqbot)" -n ss -tn 'sport =
 
 任务结束距发指令不到 55 分钟时回复原消息；超过后只能发主动消息，群里的主动消息会在开头带发起人的标识。QQ 平台是否放行、被动回复实际有效多久**都没有实测过**。送不出去的结果会在同一个人下次在同一会话发 `/pc` 指令时补上。
 
-私聊主动消息用这个脚本试（openid 是机器人日志里 `C2C_MESSAGE_CREATE` 那一行 `from` 后面的一串）：
-
-```bash
-docker compose exec -T qqbot python - <openid> < scripts/probe_c2c_message.py
-```
-
-群里用下面这个，它会**真的在群里发消息**。`group_openid` 和 `msg_id` 在群消息事件那一行日志里（`Message <msg_id> from <member_openid>@[Group:<group_openid>]`）：
-
-```bash
-# 主动文本 + 主动 Markdown
-docker compose exec -T qqbot python - <group_openid> < scripts/probe_group_message.py
-# 被动回复某条消息（发指令后 1、10、58 分钟各跑一次）
-docker compose exec -T qqbot python - <group_openid> --msg-id <msg_id> < scripts/probe_group_message.py
-```
-
-加 `--member <member_openid>` 试提及写法；配置了多个机器人时用 `--bot <AppID>` 指定。
+验证方法：在群里启动一个超过 1 小时的任务，看结束时群里是否收到通知；服务端日志里有发送结果。
 
 ### 端到端测试
 

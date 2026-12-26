@@ -1170,16 +1170,7 @@ class Identity:
 4. **失败后的补救**：同一个人下次在**同一个群**发任意 `/pc` 指令时，在回复开头带出，发出后改为 `sent`。在别的群或私聊里不带出。截图回复不带，留到下一条文字指令。
 5. 不把群里的结果改发私聊：群身份推不出 `user_openid`，也不符合 18.8。
 
-**实测脚本 `scripts/probe_group_message.py`**，写法参照 `scripts/probe_c2c_message.py`：
-
-- 用法：`docker compose exec -T qqbot python - <group_openid> [--msg-id ID] [--member MEMBER_OPENID] < scripts/probe_group_message.py`。只依赖标准库和 `httpx`，不导入本项目代码，不用重建镜像。
-- 凭证从 `QQ_BOTS` 读；配置了多个机器人时用 `--bot <AppID>` 指定，不指定用第一个。不打印密钥和访问令牌。
-- 只给群号：依次发一条主动文本、一条主动 Markdown，间隔 3 秒，内容带时间和序号。
-- 给 `--msg-id`：用 `msg_seq=100` 发一条被动文本，再用同一序号重发一次，预期第二次返回 40054005。
-- 给 `--member`：再发一条带提及的主动消息，看是否真的 @ 到人。
-- 每次请求打印 HTTP 状态和响应原文，最后提醒“接口成功后，再看群里是否真的收到”。任一步失败，退出码为 1，但继续做完其余步骤。
-- 文件头写明怎么拿 `group_openid`、`msg_id`（机器人日志里群消息事件那一行），以及建议的时间点：发指令后 1 分钟、10 分钟、58 分钟、65 分钟各跑一次。前三次判断被动有效期，最后一次判断主动消息。
-- 它会真的在群里发消息，由用户自己执行，不进自动测试。
+**实测方式**：不用脚本。部署后在群里发起任务，结束时观察群里是否收到通知（超过 55 分钟的走主动消息），并看服务端日志里的发送结果。
 
 ### 18.11 群里不能泄露的内容
 
@@ -1400,14 +1391,14 @@ class PcRequest: identity: Identity; message_id: str; args: str    # 是否群�
 |---|---|---|---|
 | T1 协议与存储 | `pc/{protocol,binding,store}.py`、`schema/v016_pc_bindings.sql`、`tests/conftest.py`、`tests/test_migrate.py`、`tests/test_pc_{protocol,binding,store}.py` | 上述测试文件；D1、D3 | Sonnet；**高风险（归属查询），Opus 审查** |
 | T2 连接服务 | `pc/link.py`、`tests/test_pc_link.py` | 该测试文件；A1、A6、A7、A9–A11、A15、A16、B、C、D2、G 的连接部分 | Sonnet；**高风险（并发、鉴权），Opus 审查** |
-| T3 指令与通知 | `pc/{service,notify,runtime}.py`、`plugins/qqbot_official/{commands,__init__}.py`、`platform/qqbot/{reply,sampling}.py`、`scripts/probe_group_message.py`、对应测试 | `tests/test_pc_{service,notify,runtime,command}.py`、`tests/test_qq_reply_send.py`、`tests/test_at_sampling.py`；其余 A 组、E、F、G | Sonnet；**高风险（权限、投递），Opus 审查** |
+| T3 指令与通知 | `pc/{service,notify,runtime}.py`、`plugins/qqbot_official/{commands,__init__}.py`、`platform/qqbot/{reply,sampling}.py`、对应测试 | `tests/test_pc_{service,notify,runtime,command}.py`、`tests/test_qq_reply_send.py`、`tests/test_at_sampling.py`；其余 A 组、E、F、G | Sonnet；**高风险（权限、投递），Opus 审查** |
 | K1 客户端连接 | `protocol.py`（复制）、`client.py`、`state.py`、`background.py`、对应测试 | 对应测试文件；H1、H2、H4、H5 | Sonnet；Sonnet 审查 |
 | K2 客户端界面 | `ui/*`、`tray.py`、`scripts/build.ps1`、`README.md`、对应测试 | 对应测试文件；H3 | Sonnet；Sonnet 审查 |
 | TJ 联调与文档 | 客户端 `tests/test_e2e.py`；服务端 `README.md`、`.env.example`、`docs/迭代记录.md` | `test_e2e.py`，含两人同时截图 | Sonnet；**Opus 全量审查** |
 
 测试按全局约定加内存上限和 `timeout 600`，只跑表中列出的文件。
 
-**上线顺序**：更新服务端（迁移自动执行，`/pc` 旧数据清空）→ 用户运行 `probe_group_message.py` → 安装新客户端 → 从启动日志复制服务器串 → 在群里绑定。
+**上线顺序**：更新服务端（迁移自动执行，`/pc` 旧数据清空）→ 用户在群里观察任务通知能否送达 → 安装新客户端 → 从启动日志复制服务器串 → 在群里绑定。
 
 ### 18.18 已自行决定的细节（可推翻）
 
