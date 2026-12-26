@@ -71,6 +71,8 @@ from qq_bot.pc.protocol import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from qq_bot.pc.approval import PendingApproval
 
 ALICE = Identity("bot1", "", "alice-openid")
@@ -102,14 +104,18 @@ class _Events:
     finished: list[store.Job] = field(default_factory=list)
     settled: list[tuple[PairTicket, str, BindOutcome]] = field(default_factory=list)
     asked: list[PendingApproval] = field(default_factory=list)
+    still_open: list[Callable[[], bool]] = field(default_factory=list)
     # 询问能不能发出去；给异常则抛出
     deliverable: bool | Exception = True
 
     async def job_finished(self, job: store.Job) -> None:
         self.finished.append(job)
 
-    async def approval_requested(self, pending: PendingApproval) -> bool:
+    async def approval_requested(
+        self, pending: PendingApproval, still_open: Callable[[], bool]
+    ) -> bool:
         self.asked.append(pending)
+        self.still_open.append(still_open)
         if isinstance(self.deliverable, Exception):
             raise self.deliverable
         return self.deliverable

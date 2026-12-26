@@ -197,7 +197,10 @@ async def test_answer_reaches_the_computer(db, tmp_path, decision) -> None:
         pending = await _asking(server, ws, binding, job.id)
         await _eventually(lambda: server.events.asked == [pending])
         assert server.link.take_approval(BOB_G1, pending.code) is None
+        [still_open] = server.events.still_open
+        assert still_open()
         assert server.link.take_approval(ALICE_G1, pending.code) is pending
+        assert not still_open()
         await server.link.answer(pending.binding, _result(pending, decision))
         result = await _expect(ws, ApprovalResult)
         assert (result.request_id, result.job_id, result.decision) == (
@@ -311,9 +314,16 @@ async def test_stop_voids_the_ask(db, tmp_path) -> None:
     async with _serving(db, tmp_path) as server:
         ws = await _online(server, pc)
         pending = await _asking(server, ws, binding, job.id)
+        await _eventually(lambda: server.events.asked == [pending])
+        [still_open] = server.events.still_open
+        assert still_open()
         await server.link.stop(binding, job.id)
         await _expect(ws, Stop)
+        assert not still_open()
         assert server.link.take_approval(ALICE, pending.code) is None
+        # 停止失败后任务还能再问：序号不能复用，否则被平台当成重复消息
+        again = await _asking(server, ws, binding, job.id, "q2")
+        assert again.sequence == 1
         await ws.close()
 
 

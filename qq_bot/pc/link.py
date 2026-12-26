@@ -92,7 +92,7 @@ from qq_bot.pc.protocol import (
 from qq_bot.pc.shot import PendingShot, ShotRefused
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
 
     import asyncpg
     from websockets.http11 import Request, Response
@@ -228,8 +228,13 @@ class LinkEvents(Protocol):
         """``claim`` 返回 ``PENDING`` 之后的结局，最多一次。"""
         ...
 
-    async def approval_requested(self, pending: PendingApproval) -> bool:
-        """把询问发给任务所属的会话；False 表示没有问到。"""
+    async def approval_requested(
+        self, pending: PendingApproval, still_open: Callable[[], bool]
+    ) -> bool:
+        """把询问发给任务所属的会话；False 表示没有问到。
+
+        ``still_open`` 为假表示已被回答、作废或过期，不能再发。
+        """
         ...
 
 
@@ -618,7 +623,7 @@ class PcLink:
             self._require(session, binding)
             if job is None or job.binding_id != binding.id:
                 raise ForeignJob
-            self._approvals.drop_job(job_id)
+            self._approvals.void_job(job_id)
             await _send(
                 session.ws, Stop(job_id=job_id, source=_source(binding.identity))
             )
@@ -685,9 +690,12 @@ class PcLink:
     async def _deliver_approval(
         self, session: _Session, pending: PendingApproval
     ) -> None:
+        def still_open() -> bool:
+            return self._approvals.device_pending(pending.device_id) is pending
+
         delivered = False
         try:
-            delivered = await self._events.approval_requested(pending)
+            delivered = await self._events.approval_requested(pending, still_open)
         except Exception as error:  # noqa: BLE001
             logger.error("授权询问发送失败: %s", type(error).__name__)  # noqa: TRY400
         # 期间已被回答或作废的不用再管

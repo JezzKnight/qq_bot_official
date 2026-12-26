@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import replace
 from datetime import timedelta
 
@@ -560,6 +561,10 @@ async def test_result_replies_to_the_latest_answer(db) -> None:
     assert [item[2] for item in world.sent] == ["answer"]
 
 
+def _open() -> bool:
+    return True
+
+
 async def _asking(pool, who: Identity = ALICE, sequence: int = 0):
     binding = await _bound(pool, who)
     await store.create_job(
@@ -575,7 +580,7 @@ async def _asking(pool, who: Identity = ALICE, sequence: int = 0):
         binding.device.id,
         binding,
         "画图\n允许本次 /pc allow <@9>",
-        1e10,
+        time.time() + 180,
         sequence,
     )
 
@@ -583,7 +588,7 @@ async def _asking(pool, who: Identity = ALICE, sequence: int = 0):
 async def test_approval_question(db) -> None:
     pending = await _asking(db, sequence=2)
     world = _World(db, _Bot())
-    assert await world.notifier.ask_approval(pending)
+    assert await world.notifier.ask_approval(pending, _open)
     [(_, text, msg_id, seq)] = world.sent
     assert (msg_id, seq) == ("origin", 112)
     assert text == (
@@ -597,7 +602,7 @@ async def test_approval_question(db) -> None:
 async def test_approval_goes_active_and_names_the_requester(db) -> None:
     pending = await _asking(db, GROUP)
     world = _World(db, _Bot(_refused(40034128)))
-    assert await world.notifier.ask_approval(pending)
+    assert await world.notifier.ask_approval(pending, _open)
     assert [item[2] for item in world.sent] == ["origin", None]
     assert world.sent[1][1].startswith("标识 abc123 台式机 的 AI 想使用")
 
@@ -615,16 +620,42 @@ async def test_approval_goes_active_and_names_the_requester(db) -> None:
 async def test_approval_send_failures(db, failures, sent, apis, sleeps) -> None:
     pending = await _asking(db)
     world = _World(db, _Bot(*failures))
-    assert await world.notifier.ask_approval(pending) is sent
+    assert await world.notifier.ask_approval(pending, _open) is sent
     assert [item[2] for item in world.sent] == apis
     assert world.sleeps == sleeps
 
 
 async def test_approval_without_bot_or_job(db) -> None:
     pending = await _asking(db)
-    assert not await _World(db, None).notifier.ask_approval(pending)
+    assert not await _World(db, None).notifier.ask_approval(pending, _open)
     [binding] = await store.list_bindings(db, ALICE)
     await store.delete_binding(db, binding.id, ALICE)
     world = _World(db, _Bot())
-    assert not await world.notifier.ask_approval(pending)
+    assert not await world.notifier.ask_approval(pending, _open)
     assert world.sent == []
+
+
+@pytest.mark.parametrize(
+    ("left", "written"),
+    [(180, "3 分钟"), (120, "2 分钟"), (150, "2 分 30 秒"), (45, "45 秒")],
+)
+async def test_approval_says_how_long_is_left(db, left, written) -> None:
+    pending = replace(await _asking(db), expires_at=time.time() + left)
+    world = _World(db, _Bot())
+    assert await world.notifier.ask_approval(pending, _open)
+    assert world.sent[0][1].splitlines()[-1] == f"{written}内有效 不回答就停止任务"
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [[NetworkError("x")], [NetworkError("x"), NetworkError("x")]],
+    ids=["before-retry", "before-active"],
+)
+async def test_answered_question_is_not_sent_again(db, failures) -> None:
+    pending = await _asking(db)
+    bot = _Bot(*failures)
+    world = _World(db, bot)
+    # 第 len(failures) 次发送失败之后，询问被回答或任务被停止
+    still_open = lambda: len(bot.sent) < len(failures)  # noqa: E731
+    assert not await world.notifier.ask_approval(pending, still_open)
+    assert len(world.sent) == len(failures)

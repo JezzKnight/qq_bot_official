@@ -23,6 +23,7 @@ from test_pc_link import (
 )
 from test_pc_link import _device as _pc_device
 
+from qq_bot.pc import service as service_module
 from qq_bot.pc import store
 from qq_bot.pc.approval import PendingApproval
 from qq_bot.pc.binding import Identity, hash_secret
@@ -1094,3 +1095,26 @@ async def test_ai_approval_over_the_real_link(db, tmp_path) -> None:
         result = await _expect(ws, ApprovalResult)
         assert result.decision is ApprovalDecision.ALLOW
         await ws.close()
+
+
+@pytest.mark.parametrize("failure", ["error", "hang"])
+async def test_answer_is_sent_even_if_it_cannot_be_recorded(
+    db, monkeypatch, caplog, failure
+) -> None:
+    _, link, chat = await _ai_world(db)
+    binding = await _job(db, "j1")
+    link.approvals.append(_pending(binding, "j1"))
+
+    async def broken(*_args: object) -> None:
+        if failure == "error":
+            msg = "secret-detail"
+            raise asyncpg.InterfaceError(msg)
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(store, "set_reply", broken)
+    monkeypatch.setattr(service_module, "REPLY_WRITE_TIMEOUT", 0.05)
+    assert await asyncio.wait_for(chat.send("allow K7M4"), TIMEOUT) == (
+        "已允许 画图 只限这次任务"
+    )
+    assert len(link.answers) == 1
+    assert "secret-detail" not in caplog.text

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import weakref
 from dataclasses import dataclass
@@ -248,6 +249,13 @@ def _segments(job: store.Job) -> list[_Segment]:
     return segments
 
 
+def _time_left(seconds: float) -> str:
+    minutes, rest = divmod(max(math.ceil(seconds), 0), 60)
+    if not rest:
+        return f"{minutes} 分钟"
+    return f"{minutes} 分 {rest} 秒" if minutes else f"{rest} 秒"
+
+
 def _reply_to(job: store.Job) -> tuple[str, datetime]:
     """被动回复用哪条消息，以及它的时间。"""
     if job.reply_msg_id and job.reply_at is not None:
@@ -325,7 +333,9 @@ class Notifier:
             if state is not store.NotifyState.SENT:
                 logger.warning("电脑结果第 %d 段没有发出: %s", index + 1, state.value)
 
-    async def ask_approval(self, pending: PendingApproval) -> bool:
+    async def ask_approval(
+        self, pending: PendingApproval, still_open: Callable[[], bool]
+    ) -> bool:
         """把授权询问发到任务所属的会话；False 表示没问到。
 
         先被动回复，发不出去改主动消息。重复送达无害：码只能用一次。
@@ -333,7 +343,8 @@ class Notifier:
 
         async def alive() -> bool:
             job = await store.get_job(self._pool, pending.job_id)
-            return job is not None and not job.state.is_terminal
+            # ``still_open`` 放在查库之后：它和发送之间不能有等待
+            return job is not None and not job.state.is_terminal and still_open()
 
         job = await store.get_job(self._pool, pending.job_id)
         if job is None:
@@ -345,7 +356,8 @@ class Notifier:
             f"{job.device_name} 的 AI 想使用「{subject}」\n"
             f"允许本次 /pc allow {pending.code}\n"
             f"拒绝 /pc deny {pending.code}\n"
-            "3 分钟内有效 不回答就停止任务"
+            f"{_time_left(pending.expires_at - self._clock().timestamp())}内有效 "
+            "不回答就停止任务"
         )
         named = text
         if identity.kind is BindingKind.GROUP:

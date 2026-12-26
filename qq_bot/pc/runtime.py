@@ -61,8 +61,10 @@ class _Events:
     ) -> None:
         await self._notifier.bind_settled(ticket, device_name, outcome)
 
-    async def approval_requested(self, pending: PendingApproval) -> bool:
-        return await self._notifier.ask_approval(pending)
+    async def approval_requested(
+        self, pending: PendingApproval, still_open: Callable[[], bool]
+    ) -> bool:
+        return await self._notifier.ask_approval(pending, still_open)
 
 
 class PcRuntime:

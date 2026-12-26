@@ -72,6 +72,8 @@ logger = logging.getLogger(__name__)
 RUN_TTL_SECONDS = 30
 # 一条回复里最多带出的未送达结果
 MAX_CARRIED = 5
+# 记下回答消息的写库时限，超时照常下发回答
+REPLY_WRITE_TIMEOUT = 3.0
 # 记住最近处理过的截图和绑定消息，重复到达时不再处理
 RECENT_MESSAGES = 100
 _ZONE = ZoneInfo("Asia/Shanghai")
@@ -519,9 +521,21 @@ class PcService:
             return NO_REQUEST
         binding, device = pending.binding, pending.binding.device
         # 先记下这条消息：之后的询问和结束通知用它做被动回复
-        await store.set_reply(
-            self._pool, pending.job_id, binding.id, request.message_id
-        )
+        # 写不进只影响之后的被动回复，回答本身不能因此丢掉
+        try:
+            await asyncio.wait_for(
+                store.set_reply(
+                    self._pool, pending.job_id, binding.id, request.message_id
+                ),
+                REPLY_WRITE_TIMEOUT,
+            )
+        except (
+            asyncpg.PostgresError,
+            asyncpg.InterfaceError,
+            OSError,
+            asyncio.TimeoutError,
+        ) as error:
+            logger.error("记录回答消息失败: %s", type(error).__name__)  # noqa: TRY400
         result = ApprovalResult(
             request_id=pending.request_id,
             job_id=pending.job_id,

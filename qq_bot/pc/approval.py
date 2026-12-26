@@ -104,10 +104,14 @@ class ApprovalBook:
         del self._pending[device_id]
         return True
 
-    def drop_job(self, job_id: str) -> None:
-        """任务结束或被要求停止。"""
-        self._asked.pop(job_id, None)
+    def void_job(self, job_id: str) -> None:
+        """任务被要求停止：作废询问。停止可能失败，询问次数要留着。"""
         self._drop(lambda pending: pending.job_id == job_id)
+
+    def drop_job(self, job_id: str) -> None:
+        """任务结束。"""
+        self._asked.pop(job_id, None)
+        self.void_job(job_id)
 
     def drop_device(self, device_id: int) -> None:
         self._pending.pop(device_id, None)
