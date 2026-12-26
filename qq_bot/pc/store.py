@@ -41,7 +41,7 @@ _JOB_SELECT = """
            b.bot_id, b.group_openid, b.openid,
            j.program, j.title, j.action, j.params, j.state, j.detail, j.summary,
            j.origin_msg_id, j.created_at, j.updated_at, j.finished_at,
-           j.notify_state
+           j.notify_state, j.result, j.unverified, j.reply_msg_id, j.reply_at
 """
 _JOB_JOIN = """
     JOIN pc_devices d ON d.id = j.device_id
@@ -121,6 +121,11 @@ class Job:
     updated_at: datetime
     finished_at: datetime | None
     notify_state: NotifyState
+    result: str
+    unverified: bool
+    # 发起人最近一次有效回答的消息，空串表示还没有，回复时用 origin_msg_id
+    reply_msg_id: str
+    reply_at: datetime | None
 
 
 def job_id_for(bot_id: str, message_id: str) -> str:
@@ -164,6 +169,10 @@ def _job(row: asyncpg.Record) -> Job:
         updated_at=row["updated_at"],
         finished_at=row["finished_at"],
         notify_state=NotifyState(row["notify_state"]),
+        result=row["result"],
+        unverified=row["unverified"],
+        reply_msg_id=row["reply_msg_id"],
+        reply_at=row["reply_at"],
     )
 
 
@@ -445,7 +454,8 @@ async def apply_report(
                 finished_at=CASE WHEN $7::boolean THEN greatest(created_at,
                     least(coalesce(to_timestamp($8::double precision), now()),
                           now())) END,
-                notify_state=CASE WHEN $7::boolean THEN $9 ELSE notify_state END
+                notify_state=CASE WHEN $7::boolean THEN $9 ELSE notify_state END,
+                result=$10, unverified=$11
              WHERE id=$1 AND device_id=$2 AND state IN ('pending', 'running')
                AND seq < $6
             RETURNING *
@@ -461,6 +471,8 @@ async def apply_report(
         terminal,
         report.finished_at,
         NotifyState.PENDING.value,
+        report.result,
+        report.unverified,
     )
     return None if row is None else _job(row)
 
@@ -616,4 +628,19 @@ async def set_notify_state(pool: asyncpg.Pool, job_id: str, state: NotifyState) 
         "UPDATE pc_jobs SET notify_state=$2, updated_at=now() WHERE id=$1",
         job_id,
         state.value,
+    )
+
+
+async def set_reply(
+    pool: asyncpg.Pool, job_id: str, binding_id: int, msg_id: str
+) -> None:
+    """记下发起人刚用来回答的消息；任务不属于该绑定时不写。"""
+    await pool.execute(
+        """
+        UPDATE pc_jobs SET reply_msg_id=$3, reply_at=now(), updated_at=now()
+         WHERE id=$1 AND binding_id=$2
+        """,
+        job_id,
+        binding_id,
+        msg_id,
     )

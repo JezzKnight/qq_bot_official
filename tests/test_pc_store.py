@@ -417,3 +417,47 @@ async def test_close_unstarted_jobs_leaves_running_ones(db) -> None:
     closed = await store.close_unstarted_jobs(db, binding.device.id, set(), 30)
 
     assert [(j.id, j.identity) for j in closed] == [(pending.id, ALICE)]
+
+
+async def test_terminal_report_stores_result_and_unverified(db) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding)
+    await store.create_job(db, job)
+    created = await store.get_job(db, job.id)
+    assert created is not None
+    assert (created.result, created.unverified) == ("", False)
+    assert (created.reply_msg_id, created.reply_at) == ("", None)
+
+    report = _report(job.id, 1, JobState.SUCCEEDED).model_copy(
+        update={"result": "完整结论\n第二段", "unverified": True}
+    )
+    done = await store.apply_report(db, binding.device.id, report)
+
+    assert done is not None
+    assert (done.result, done.unverified) == ("完整结论\n第二段", True)
+    assert await store.get_job(db, job.id) == done
+    assert await store.latest_jobs(db, ALICE) == [done]
+    assert await store.undelivered(db, "bot1") == [done]
+
+
+async def test_set_reply_only_touches_that_bindings_job(db) -> None:
+    binding = await _bind(db)
+    other = await _add(db, binding.device.id, BOB)
+    job = _new_job(binding)
+    await store.create_job(db, job)
+
+    await store.set_reply(db, job.id, other.id, "stranger")
+    untouched = await store.get_job(db, job.id)
+    assert untouched is not None
+    assert (untouched.reply_msg_id, untouched.reply_at) == ("", None)
+
+    await store.set_reply(db, job.id, binding.id, "r1")
+    first = await store.get_job(db, job.id)
+    await store.set_reply(db, job.id, binding.id, "r2")
+    second = await store.get_job(db, job.id)
+
+    assert first is not None and second is not None
+    assert first.reply_at is not None and second.reply_at is not None
+    assert (first.reply_msg_id, second.reply_msg_id) == ("r1", "r2")
+    assert second.reply_at >= first.reply_at
+    assert second.origin_msg_id == "m1"

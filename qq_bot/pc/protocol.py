@@ -54,6 +54,10 @@ SUMMARY_LIMIT = 600
 TITLE_LIMIT = 64
 NOTE_LIMIT = 200
 CHOICE_VALUE_LIMIT = 64
+# 整句任务的上限（码点数）；超出判为不合法，不截断
+PROMPT_LIMIT = 2000
+RESULT_LIMIT = 3000
+MAX_REQUEST_ID_LENGTH = 64
 MAX_JOB_ID_LENGTH = 64
 # 截图整图是 JPEG，分块传
 MAX_SHOT_BYTES = 1024 * 1024
@@ -92,6 +96,14 @@ class BindingKind(str, Enum):
 
     PRIVATE = "private"
     GROUP = "group"
+
+
+class ApprovalDecision(str, Enum):
+    """对一次询问的回答；``undeliverable`` 表示没能问到用户。"""
+
+    ALLOW = "allow"
+    DENY = "deny"
+    UNDELIVERABLE = "undeliverable"
 
 
 class CloseCode(IntEnum):
@@ -147,6 +159,10 @@ def _clip_summary(value: str) -> str:
     return _clip(value, SUMMARY_LIMIT)
 
 
+def _clip_result(value: str) -> str:
+    return _clip(value, RESULT_LIMIT)
+
+
 def _clip_title(value: str) -> str:
     return _clip(value, TITLE_LIMIT)
 
@@ -166,6 +182,8 @@ Identifier = Annotated[str, Field(pattern=r"^[a-z0-9_]{1,32}$")]
 DeviceId = Annotated[int, Field(ge=1, le=_MAX_ID)]
 BindingId = Annotated[int, Field(ge=1, le=_MAX_ID)]
 Timestamp = Annotated[float, Field(ge=0, le=_MAX_TIMESTAMP, allow_inf_nan=False)]
+JobId = Annotated[str, Field(max_length=MAX_JOB_ID_LENGTH)]
+RequestId = Annotated[str, Field(min_length=1, max_length=MAX_REQUEST_ID_LENGTH)]
 
 
 class _Model(BaseModel):
@@ -206,6 +224,8 @@ class ActionInfo(_Model):
     description: str
     default: bool
     params: list[ParamSpec] = Field(default_factory=list, max_length=MAX_PARAMS)
+    # 接受整句话（走 Run.prompt），这类动作不接受 params
+    prompt: bool = False
 
 
 class ProgramInfo(_Model):
@@ -239,7 +259,7 @@ class Attachment(_Model):
 
 
 class JobReport(_Model):
-    job_id: Annotated[str, Field(max_length=MAX_JOB_ID_LENGTH)]
+    job_id: JobId
     program: str
     action: str
     state: JobState
@@ -249,6 +269,10 @@ class JobReport(_Model):
     seq: int = Field(ge=1, le=_MAX_SEQ)
     started_at: Timestamp
     finished_at: Timestamp | None = None
+    # 完整结论，summary 只是开头；可能引用屏幕内容，不进 repr
+    result: Annotated[str, AfterValidator(_clip_result)] = Field(default="", repr=False)
+    # 程序自称完成，但没有核实过结果
+    unverified: bool = False
     attachments: list[Attachment] = Field(default_factory=list)
 
 
@@ -365,6 +389,24 @@ class ShotError(_Model):
     message: Annotated[str, AfterValidator(_clip_note)]
 
 
+class ApprovalRequest(_Model):
+    """任务要用清单外的应用，请用户在 QQ 上回答。"""
+
+    type: Literal["approval_request"] = "approval_request"
+    request_id: RequestId
+    job_id: JobId
+    subject: Title
+    # 服务端时间
+    expires_at: Timestamp
+
+
+class ApprovalCancel(_Model):
+    """任务结束或超时，询问作废。"""
+
+    type: Literal["approval_cancel"] = "approval_cancel"
+    request_id: RequestId
+
+
 ClientMessage = (
     Register
     | Auth
@@ -378,6 +420,8 @@ ClientMessage = (
     | Event
     | ShotData
     | ShotError
+    | ApprovalRequest
+    | ApprovalCancel
 )
 
 
@@ -441,11 +485,16 @@ class Ready(_Model):
 
 
 class Run(_Model):
+    # 服务端构造时超长会抛错，异常文字里不能带出正文
+    model_config = ConfigDict(extra="ignore", hide_input_in_errors=True)
+
     type: Literal["run"] = "run"
     job_id: str
     program: str
     action: str
     params: ActionParams
+    # 整句任务原文，不进 repr
+    prompt: str | None = Field(default=None, max_length=PROMPT_LIMIT, repr=False)
     expires_at: Timestamp
     source: Source
 
@@ -460,6 +509,14 @@ class Shot(_Model):
     type: Literal["shot"] = "shot"
     request_id: str
     expires_at: Timestamp
+    source: Source
+
+
+class ApprovalResult(_Model):
+    type: Literal["approval_result"] = "approval_result"
+    request_id: RequestId
+    job_id: JobId
+    decision: ApprovalDecision
     source: Source
 
 
@@ -486,6 +543,7 @@ ServerMessage = (
     | Run
     | Stop
     | Shot
+    | ApprovalResult
     | JobAck
     | ErrorMessage
 )
@@ -510,6 +568,8 @@ _CLIENT_TYPES: dict[str, type[ClientMessage]] = {
     "event": Event,
     "shot_data": ShotData,
     "shot_error": ShotError,
+    "approval_request": ApprovalRequest,
+    "approval_cancel": ApprovalCancel,
 }
 _SERVER_TYPES: dict[str, type[ServerMessage]] = {
     "registered": Registered,
@@ -522,6 +582,7 @@ _SERVER_TYPES: dict[str, type[ServerMessage]] = {
     "run": Run,
     "stop": Stop,
     "shot": Shot,
+    "approval_result": ApprovalResult,
     "job_ack": JobAck,
     "error": ErrorMessage,
 }

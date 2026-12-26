@@ -71,6 +71,8 @@ CLIENT_MESSAGES = [
     p.Programs(programs=[PROGRAM], screenshot=True),
     p.ShotData(request_id="r", index=0, total=1, data="eA=="),
     p.ShotError(request_id="r", message="电脑锁屏了"),
+    p.ApprovalRequest(request_id="r", job_id="j1", subject="画图", expires_at=1.0),
+    p.ApprovalCancel(request_id="r"),
     p.RunResult(job_id="j1", accepted=False, code=p.BUSY_CODE, message="忙"),
     p.JobUpdate(job=REPORT),
     p.Event(event_id="e1", program="备份", title="备份工具", text="x", at=1.0),
@@ -97,6 +99,12 @@ SERVER_MESSAGES = [
         source=SOURCE,
     ),
     p.Stop(job_id="j1", source=SOURCE),
+    p.ApprovalResult(
+        request_id="r",
+        job_id="j1",
+        decision=p.ApprovalDecision.UNDELIVERABLE,
+        source=SOURCE,
+    ),
     p.Shot(request_id="r", expires_at=1030.0, source=SOURCE),
     p.JobAck(job_id="j1", seq=2),
     p.ErrorMessage(code=p.REGISTER_LIMITED, message="不行"),
@@ -279,3 +287,114 @@ def test_free_text_fields_are_bounded() -> None:
 def test_device_name_cannot_contain_at(name) -> None:
     with pytest.raises(ValueError, match="电脑名不能含 @"):
         p.Register(protocol=2, name=name, client_version="1")
+
+
+def _run(**extra: object) -> str:
+    data = {
+        "type": "run",
+        "job_id": "j",
+        "program": "ai",
+        "action": "ask",
+        "params": {},
+        "expires_at": 1,
+        "source": {"kind": "private", "tail": "a1b2c3"},
+    }
+    return json.dumps(data | extra)
+
+
+def test_new_fields_default_when_absent() -> None:
+    run = p.parse_server_message(_run())
+    assert isinstance(run, p.Run)
+    assert run.prompt is None
+    info = p.ActionInfo(name="start", title="开始", description="", default=True)
+    assert info.prompt is False
+    old = REPORT.model_dump(exclude={"result", "unverified"})
+    report = p.JobReport.model_validate(old)
+    assert (report.result, report.unverified) == ("", False)
+
+
+def test_new_fields_roundtrip() -> None:
+    prompt = "  @x a=b\n画一只猫 😀 & | % --help " + "字" * 1900
+    run = p.parse_server_message(_run(prompt=prompt))
+    assert isinstance(run, p.Run)
+    assert run.prompt == prompt
+    assert p.parse_server_message(run.model_dump_json()) == run
+    report = REPORT.model_copy(update={"result": "结论\n全文", "unverified": True})
+    frame = p.JobUpdate(job=report).model_dump_json()
+    assert p.parse_client_message(frame) == p.JobUpdate(job=report)
+    info = p.ActionInfo(
+        name="ask", title="问", description="", default=True, prompt=True
+    )
+    assert p.ActionInfo.model_validate_json(info.model_dump_json()).prompt is True
+
+
+def test_prompt_and_result_are_not_in_repr() -> None:
+    run = p.parse_server_message(_run(prompt="SECRET"))
+    report = REPORT.model_copy(update={"result": "SECRET"})
+    assert "SECRET" not in repr(run)
+    assert "SECRET" not in repr(p.JobUpdate(job=report))
+
+
+def test_prompt_limit_counts_code_points_and_does_not_truncate() -> None:
+    longest = p.parse_server_message(_run(prompt="😀" * 2000))
+    assert isinstance(longest, p.Run)
+    assert longest.prompt == "😀" * 2000
+    with pytest.raises(p.ProtocolError, match="prompt") as caught:
+        p.parse_server_message(_run(prompt="密" * 2001))
+    assert "密" not in str(caught.value)
+
+
+def test_constructing_an_oversized_run_does_not_echo_the_prompt() -> None:
+    with pytest.raises(ValueError, match="prompt") as caught:
+        p.Run(
+            job_id="j",
+            program="ai",
+            action="ask",
+            params={},
+            prompt="密" * 2001,
+            expires_at=1.0,
+            source=SOURCE,
+        )
+    assert "密" not in str(caught.value)
+
+
+def test_result_and_subject_are_clipped() -> None:
+    data = REPORT.model_dump()
+    data["result"] = "a\x00" + "r" * 4000
+    result = p.JobReport.model_validate(data).result
+    assert len(result) == 3000
+    assert "\x00" not in result
+    request = p.ApprovalRequest(
+        request_id="r", job_id="j", subject="s" * 100, expires_at=1.0
+    )
+    assert len(request.subject) == 64
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        '{"type": "approval_request", "request_id": "", "job_id": "j",'
+        ' "subject": "x", "expires_at": 1}',
+        '{"type": "approval_request", "request_id": "r", "job_id": "j",'
+        ' "subject": "x"}',
+        '{"type": "approval_cancel"}',
+    ],
+)
+def test_invalid_approval_frame_from_client(frame) -> None:
+    with pytest.raises(p.ProtocolError):
+        p.parse_client_message(frame)
+
+
+@pytest.mark.parametrize("decision", ["always", "", None])
+def test_only_known_decisions_are_accepted(decision) -> None:
+    frame = json.dumps(
+        {
+            "type": "approval_result",
+            "request_id": "r",
+            "job_id": "j",
+            "decision": decision,
+            "source": {"kind": "private", "tail": "a1b2c3"},
+        }
+    )
+    with pytest.raises(p.ProtocolError, match="decision"):
+        p.parse_server_message(frame)
