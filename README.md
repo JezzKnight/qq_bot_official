@@ -40,9 +40,13 @@ QQ | Bot <AppID> connected
 | `DATABASE_URL` | PostgreSQL 一行连接串（`postgresql://user:password@host:5432/db`，特殊字符需 URL 编码）|
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
+| `PERCEPTION_BASE_URL` / `PERCEPTION_API_KEY` / `PERCEPTION_MODEL` | 群聊接话判断、关键词分类和过渡句。三项缺一时保留规则判断，模糊情况跳过，过渡句使用兜底文本 |
+| `VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL` | 静态图、动图、表情包和视频共用的视觉模型 |
 | `BILIBILI_COOKIE` | B 站登录 Cookie（AI 字幕需要；至少 `SESSDATA=...`）|
 | `VIDEO_UNDERSTANDING_ENABLED` | 视频理解总开关：`true` 解析视频（工具 + 后台任务）；其余参数见 `config/video.yaml` |
 | `AUTO_CONVERSATION_ENABLED` | 对话拉起总开关：`true` 自动接话；`false` 只响应 @bot/私聊 |
+
+`/model` 只切换当前会话的对话模型。感知和视觉各自填写 OpenAI 兼容根地址、密钥及平台实际模型 ID，示例见 `.env.example`。修改后重启进程，Docker 部署需重建容器以加载新环境变量。
 
 ## 结构
 
