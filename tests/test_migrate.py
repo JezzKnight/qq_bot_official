@@ -37,11 +37,11 @@ async def test_migrations_create_all_tables(db) -> None:
 
 
 async def test_schema_version_is_latest(db) -> None:
-    assert await db.fetchval("SELECT max(version) FROM schema_version") == 17
+    assert await db.fetchval("SELECT max(version) FROM schema_version") == 18
 
 
 async def test_migrations_idempotent(db) -> None:
-    assert await apply_migrations(db) == 17
+    assert await apply_migrations(db) == 18
 
 
 async def test_all_tables_and_columns_have_comments(db) -> None:
@@ -99,8 +99,8 @@ async def test_upgrade_from_v015_rebuilds_only_the_pc_tables(monkeypatch) -> Non
             )
             monkeypatch.setattr(migrate, "_migrations", lambda: every)
 
-            assert await apply_migrations(pool) == 17
-            assert await apply_migrations(pool) == 17
+            assert await apply_migrations(pool) == 18
+            assert await apply_migrations(pool) == 18
 
             for table in ("pc_devices", "pc_bindings", "pc_jobs"):
                 assert await pool.fetchval(f"SELECT count(*) FROM {table}") == 0
@@ -158,10 +158,11 @@ async def test_upgrade_from_v016_keeps_jobs(monkeypatch) -> None:
             )
             monkeypatch.setattr(migrate, "_migrations", lambda: every)
 
-            assert await apply_migrations(pool) == 17
+            assert await apply_migrations(pool) == 18
 
             row = await pool.fetchrow(
-                "SELECT summary, result, unverified, reply_msg_id, reply_at"
+                "SELECT summary, result, unverified, reply_msg_id, reply_at,"
+                " is_ai, duration_ms, usage, estimated_cost_cny, pricing_snapshot"
                 " FROM pc_jobs WHERE id='j'"
             )
             assert dict(row) == {
@@ -170,7 +171,70 @@ async def test_upgrade_from_v016_keeps_jobs(monkeypatch) -> None:
                 "unverified": False,
                 "reply_msg_id": "",
                 "reply_at": None,
+                "is_ai": False,
+                "duration_ms": None,
+                "usage": None,
+                "estimated_cost_cny": None,
+                "pricing_snapshot": None,
             }
+        finally:
+            await pool.close()
+    finally:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.close()
+
+
+async def test_upgrade_from_v017_keeps_prompt_fields(monkeypatch) -> None:
+    url = parse_database_url(database_url())
+    name = "qq_bot_test_upgrade_v017"
+    admin = await asyncpg.connect(url.render(database="postgres"))
+    try:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.execute(f'CREATE DATABASE "{name}"')
+        pool = await asyncpg.create_pool(
+            url.render(database=name), min_size=1, max_size=1
+        )
+        try:
+            every = migrate._migrations()
+            monkeypatch.setattr(
+                migrate, "_migrations", lambda: [m for m in every if m[0] <= 17]
+            )
+            assert await apply_migrations(pool) == 17
+            await pool.execute(
+                "INSERT INTO pc_devices (name, token_hash) VALUES ('pc', 'h')"
+            )
+            await pool.execute(
+                "INSERT INTO pc_bindings (device_id, bot_id, openid)"
+                " VALUES (1, 'b', 'u')"
+            )
+            await pool.execute(
+                "INSERT INTO pc_jobs (id, device_id, binding_id, program, title,"
+                " action, state, summary, origin_msg_id, result, unverified,"
+                " reply_msg_id, reply_at)"
+                " VALUES ('j', 1, 1, 'p', 't', 'a', 'succeeded', 'old', 'm',"
+                " 'done', true, 'r', now())"
+            )
+            monkeypatch.setattr(migrate, "_migrations", lambda: every)
+
+            assert await apply_migrations(pool) == 18
+
+            row = await pool.fetchrow(
+                "SELECT summary, result, unverified, reply_msg_id, reply_at,"
+                " is_ai, duration_ms, usage, estimated_cost_cny, pricing_snapshot"
+                " FROM pc_jobs WHERE id='j'"
+            )
+            assert (row["summary"], row["result"], row["unverified"]) == (
+                "old",
+                "done",
+                True,
+            )
+            assert row["reply_msg_id"] == "r"
+            assert row["reply_at"] is not None
+            assert row["is_ai"] is False
+            assert row["duration_ms"] is None
+            assert row["usage"] is None
+            assert row["estimated_cost_cny"] is None
+            assert row["pricing_snapshot"] is None
         finally:
             await pool.close()
     finally:

@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
+from datetime import date
 from enum import Enum, IntEnum
 from typing import Annotated, Literal
 
@@ -23,6 +25,8 @@ from pydantic import (
     StrictInt,
     StrictStr,
     ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
     model_validator,
 )
 
@@ -63,11 +67,15 @@ MAX_JOB_ID_LENGTH = 64
 MAX_SHOT_BYTES = 1024 * 1024
 MAX_SHOT_CHUNKS = 32
 MAX_SHOT_CHUNK_BYTES = 32 * 1024
+MAX_JOB_DURATION_MS = 86_400_000
+MAX_USAGE_BUCKETS = 8
+MAX_USAGE_LABEL_LENGTH = 64
 PARAM_TYPES = ("int", "bool", "choice")
 
 _MAX_ID = 2**63 - 1
 _MAX_SEQ = 2**31 - 1
 _MAX_TIMESTAMP = 1e11
+_MAX_USAGE_COUNT = _MAX_SEQ
 
 ParamValue = StrictBool | StrictInt | StrictStr
 ActionParams = dict[str, ParamValue]
@@ -258,6 +266,119 @@ class Attachment(_Model):
     sha256: str
 
 
+_HOUR_UTC_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):00:00Z$",
+    re.ASCII,
+)
+_DurationMs = Annotated[StrictInt, Field(ge=0, le=MAX_JOB_DURATION_MS)]
+_UsageCount = Annotated[StrictInt, Field(ge=0, le=_MAX_ID)]
+_UsageSteps = Annotated[StrictInt, Field(ge=0, le=_MAX_USAGE_COUNT)]
+
+
+def _check_hour_utc(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not _HOUR_UTC_RE.fullmatch(value):
+        msg = "hour_utc 必须是 YYYY-MM-DDTHH:00:00Z"
+        raise ValueError(msg)
+    try:
+        date.fromisoformat(value[:10])
+    except ValueError:
+        msg = "hour_utc 日期不合法"
+        raise ValueError(msg) from None
+    return value
+
+
+def _ignore_invalid_extension(
+    value: object, handler: ValidatorFunctionWrapHandler
+) -> object:
+    # 扩展字段损坏时只丢弃该字段，保留任务状态和结果
+    try:
+        return handler(value)
+    except ValidationError:
+        return None
+
+
+class UsageBucket(BaseModel):
+    """按提供方、模型和 UTC 整点分组的用量桶。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    provider: Annotated[
+        StrictStr,
+        Field(max_length=MAX_USAGE_LABEL_LENGTH, pattern=r"^[A-Za-z0-9._:/-]*$"),
+    ]
+    model: Annotated[
+        StrictStr,
+        Field(max_length=MAX_USAGE_LABEL_LENGTH, pattern=r"^[A-Za-z0-9._:/-]*$"),
+    ]
+    hour_utc: Annotated[str | None, AfterValidator(_check_hour_utc)]
+    input_uncached: _UsageCount | None = None
+    input_cached: _UsageCount | None = None
+    cache_write: _UsageCount | None = None
+    output: _UsageCount | None = None
+    total: _UsageCount
+
+    @model_validator(mode="after")
+    def _check_splits(self) -> UsageBucket:
+        parts = (
+            self.input_uncached,
+            self.input_cached,
+            self.cache_write,
+            self.output,
+        )
+        known = [value for value in parts if value is not None]
+        known_sum = sum(known)
+        if known_sum > self.total:
+            msg = "已知拆分之和不能大于总量"
+            raise ValueError(msg)
+        if all(value is not None for value in parts) and known_sum != self.total:
+            msg = "拆分齐全时之和必须等于总量"
+            raise ValueError(msg)
+        return self
+
+
+class JobUsage(BaseModel):
+    """任务用量汇总；拒绝未知字段，避免客户端报价混入。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: Annotated[StrictInt, Field(ge=1, le=1)]
+    coverage: Literal["complete", "partial", "unknown"]
+    steps_seen: _UsageSteps
+    steps_counted: _UsageSteps
+    buckets: list[UsageBucket] = Field(max_length=MAX_USAGE_BUCKETS)
+
+    @model_validator(mode="after")
+    def _check_usage(self) -> JobUsage:
+        if self.steps_counted > self.steps_seen:
+            msg = "steps_counted 不能大于 steps_seen"
+            raise ValueError(msg)
+        if self.coverage == "complete" and self.steps_counted != self.steps_seen:
+            msg = "complete 时 steps_counted 必须等于 steps_seen"
+            raise ValueError(msg)
+        if self.coverage == "unknown" and self.steps_counted != 0:
+            msg = "unknown 时 steps_counted 必须为零"
+            raise ValueError(msg)
+        if self.steps_counted == 0:
+            if self.buckets:
+                msg = "steps_counted 为零时桶必须为空"
+                raise ValueError(msg)
+        elif not self.buckets or len(self.buckets) > self.steps_counted:
+            msg = "桶数必须在 1 到 steps_counted 之间"
+            raise ValueError(msg)
+        if sum(bucket.total for bucket in self.buckets) > _MAX_ID:
+            msg = "所有桶总量合计超出上限"
+            raise ValueError(msg)
+        keys = [
+            (bucket.provider, bucket.model, bucket.hour_utc) for bucket in self.buckets
+        ]
+        if len(set(keys)) != len(keys):
+            msg = "用量桶重复"
+            raise ValueError(msg)
+        return self
+
+
 class JobReport(_Model):
     job_id: JobId
     program: str
@@ -274,6 +395,15 @@ class JobReport(_Model):
     # 程序自称完成，但没有核实过结果
     unverified: bool = False
     attachments: list[Attachment] = Field(default_factory=list)
+    # 扩展字段无效时各自降级为 None，保留任务终态与结果
+    duration_ms: Annotated[
+        _DurationMs | None,
+        WrapValidator(_ignore_invalid_extension),
+    ] = None
+    usage: Annotated[
+        JobUsage | None,
+        WrapValidator(_ignore_invalid_extension),
+    ] = None
 
 
 class BindingInfo(_Model):

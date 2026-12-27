@@ -9,17 +9,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING
 
 import asyncpg
 
+from qq_bot.pc import pricing
 from qq_bot.pc.binding import Identity
-from qq_bot.pc.protocol import MAX_BINDINGS, ActionParams, JobReport, JobState
+from qq_bot.pc.protocol import (
+    MAX_BINDINGS,
+    ActionParams,
+    JobReport,
+    JobState,
+    JobUsage,
+)
 
 if TYPE_CHECKING:
     from datetime import datetime, timedelta
+    from decimal import Decimal
 
 # 每个身份的电脑上限
 MAX_DEVICES = 5
@@ -27,6 +36,8 @@ MAX_DEVICES = 5
 MAX_UNBOUND_DEVICES = 500
 # 刚下发的任务可能还没进客户端的记录，对账时先放过
 LOST_GRACE_SECONDS = 30
+
+logger = logging.getLogger(__name__)
 
 _SERVER_STATES = frozenset({JobState.PENDING, JobState.REJECTED, JobState.LOST})
 
@@ -41,7 +52,9 @@ _JOB_SELECT = """
            b.bot_id, b.group_openid, b.openid,
            j.program, j.title, j.action, j.params, j.state, j.detail, j.summary,
            j.origin_msg_id, j.created_at, j.updated_at, j.finished_at,
-           j.notify_state, j.result, j.unverified, j.reply_msg_id, j.reply_at
+           j.notify_state, j.result, j.unverified, j.reply_msg_id, j.reply_at,
+           j.is_ai, j.duration_ms, j.usage, j.estimated_cost_cny,
+           j.pricing_snapshot
 """
 _JOB_JOIN = """
     JOIN pc_devices d ON d.id = j.device_id
@@ -100,6 +113,7 @@ class NewJob:
     action: str
     params: ActionParams
     origin_msg_id: str
+    is_ai: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +140,11 @@ class Job:
     # 发起人最近一次有效回答的消息，空串表示还没有，回复时用 origin_msg_id
     reply_msg_id: str
     reply_at: datetime | None
+    is_ai: bool = False
+    duration_ms: int | None = None
+    usage: JobUsage | None = None
+    estimated_cost_cny: Decimal | None = None
+    pricing_snapshot: dict[str, object] | None = None
 
 
 def job_id_for(bot_id: str, message_id: str) -> str:
@@ -148,6 +167,57 @@ def _binding(row: asyncpg.Record) -> Binding:
         identity=_identity(row),
         bound_at=row["bound_at"],
     )
+
+
+def _decode_usage(value: object) -> JobUsage | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = json.loads(value)
+    return JobUsage.model_validate(value)
+
+
+def _frozen_quote(
+    usage: JobUsage | None,
+) -> tuple[Decimal | None, dict[str, object]]:
+    """计价失败只降级原因，不影响任务结果和已存用量。"""
+    try:
+        quote = pricing.quote_usage(usage)
+    except Exception as error:  # noqa: BLE001
+        logger.warning("任务计价失败: %s", type(error).__name__)
+        return None, {"version": 1, "status": "error", "reason": "pricing_failed"}
+    return quote.amount_cny, quote.snapshot
+
+
+def _as_partial_usage(usage: JobUsage) -> JobUsage:
+    """运行中或沿用的用量不能冒充完整，完整覆盖降为部分。"""
+    if usage.coverage != "complete":
+        return usage
+    return usage.model_copy(update={"coverage": "partial"})
+
+
+def _ai_report_fields(
+    existing: asyncpg.Record, report: JobReport, *, terminal: bool
+) -> tuple[
+    int | None, dict[str, object] | None, Decimal | None, dict[str, object] | None
+]:
+    """只有库内标记为 AI 的任务才写统计，缺失值沿用已存快照。"""
+    if not existing["is_ai"]:
+        return None, None, None, None
+    # 缺失快照不抹掉运行中已知的部分用量
+    duration_ms = report.duration_ms
+    if duration_ms is None:
+        duration_ms = existing["duration_ms"]
+    reused = report.usage is None
+    usage = _decode_usage(existing["usage"]) if reused else report.usage
+    if usage is not None and (reused or not terminal):
+        usage = _as_partial_usage(usage)
+    usage_json = None if usage is None else usage.model_dump(mode="json")
+    cost: Decimal | None = None
+    snapshot: dict[str, object] | None = None
+    if terminal:
+        cost, snapshot = _frozen_quote(usage)
+    return duration_ms, usage_json, cost, snapshot
 
 
 def _job(row: asyncpg.Record) -> Job:
@@ -173,6 +243,11 @@ def _job(row: asyncpg.Record) -> Job:
         unverified=row["unverified"],
         reply_msg_id=row["reply_msg_id"],
         reply_at=row["reply_at"],
+        is_ai=bool(row["is_ai"]),
+        duration_ms=row["duration_ms"],
+        usage=_decode_usage(row["usage"]),
+        estimated_cost_cny=row["estimated_cost_cny"],
+        pricing_snapshot=row["pricing_snapshot"],
     )
 
 
@@ -397,8 +472,8 @@ async def create_job(pool: asyncpg.Pool, job: NewJob) -> JobCreation:
             """
             INSERT INTO pc_jobs
                 (id, device_id, binding_id, program, title, action, params,
-                 state, origin_msg_id)
-            SELECT $1, b.device_id, b.id, $4, $5, $6, $7, $8, $9
+                 state, origin_msg_id, is_ai)
+            SELECT $1, b.device_id, b.id, $4, $5, $6, $7, $8, $9, $10
               FROM pc_bindings b WHERE b.id=$3 AND b.device_id=$2
             ON CONFLICT (id) DO NOTHING
             """,
@@ -411,6 +486,7 @@ async def create_job(pool: asyncpg.Pool, job: NewJob) -> JobCreation:
             job.params,
             JobState.PENDING.value,
             job.origin_msg_id,
+            job.is_ai,
         )
     except asyncpg.ForeignKeyViolationError:
         # 写入途中绑定被删了
@@ -444,37 +520,67 @@ async def apply_report(
     if report.state in _SERVER_STATES:
         return None
     terminal = report.state.is_terminal
-    # finished_at 用客户端时间（离线完成后补报时用时才对），限制在
-    # [创建时间, 现在] 以内抵消时钟偏差
-    row = await pool.fetchrow(
-        f"""
-        WITH j AS (
-            UPDATE pc_jobs SET
-                state=$3, detail=$4, summary=$5, seq=$6, updated_at=now(),
-                finished_at=CASE WHEN $7::boolean THEN greatest(created_at,
-                    least(coalesce(to_timestamp($8::double precision), now()),
-                          now())) END,
-                notify_state=CASE WHEN $7::boolean THEN $9 ELSE notify_state END,
-                result=$10, unverified=$11
+    async with pool.acquire() as conn, conn.transaction():
+        # 锁住任务行，避免并发上报用旧快照覆盖新数据或重复计价
+        existing = await conn.fetchrow(
+            """
+            SELECT is_ai, duration_ms, usage FROM pc_jobs
              WHERE id=$1 AND device_id=$2 AND state IN ('pending', 'running')
-               AND seq < $6
-            RETURNING *
+               AND seq < $3
+             FOR UPDATE
+            """,
+            report.job_id,
+            device_id,
+            report.seq,
         )
-        {_JOB_SELECT} FROM j {_JOB_JOIN}
-        """,
-        report.job_id,
-        device_id,
-        report.state.value,
-        report.detail,
-        report.summary,
-        report.seq,
-        terminal,
-        report.finished_at,
-        NotifyState.PENDING.value,
-        report.result,
-        report.unverified,
-    )
-    return None if row is None else _job(row)
+        if existing is None:
+            return None
+        duration_ms, usage_json, cost, snapshot = _ai_report_fields(
+            existing, report, terminal=terminal
+        )
+        # finished_at 用客户端时间（离线完成后补报时用时才对），限制在
+        # [创建时间, 现在] 以内抵消时钟偏差
+        row = await conn.fetchrow(
+            f"""
+            WITH j AS (
+                UPDATE pc_jobs SET
+                    state=$3, detail=$4, summary=$5, seq=$6, updated_at=now(),
+                    finished_at=CASE WHEN $7::boolean THEN greatest(created_at,
+                        least(coalesce(to_timestamp($8::double precision), now()),
+                              now())) END,
+                    notify_state=CASE WHEN $7::boolean THEN $9
+                        ELSE notify_state END,
+                    result=$10, unverified=$11,
+                    duration_ms=CASE WHEN is_ai THEN $12 ELSE duration_ms END,
+                    usage=CASE WHEN is_ai THEN $13::jsonb ELSE usage END,
+                    estimated_cost_cny=CASE WHEN is_ai AND $7::boolean
+                        THEN $14 ELSE estimated_cost_cny END,
+                    pricing_snapshot=CASE WHEN is_ai AND $7::boolean
+                        THEN $15::jsonb ELSE pricing_snapshot END
+                 WHERE id=$1 AND device_id=$2
+                   AND state IN ('pending', 'running')
+                   AND seq < $6
+                RETURNING *
+            )
+            {_JOB_SELECT} FROM j {_JOB_JOIN}
+            """,
+            report.job_id,
+            device_id,
+            report.state.value,
+            report.detail,
+            report.summary,
+            report.seq,
+            terminal,
+            report.finished_at,
+            NotifyState.PENDING.value,
+            report.result,
+            report.unverified,
+            duration_ms,
+            usage_json,
+            cost,
+            snapshot,
+        )
+        return None if row is None else _job(row)
 
 
 async def reject_job(

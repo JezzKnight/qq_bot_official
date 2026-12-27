@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
 from qq_bot.pc import store
 from qq_bot.pc.binding import Identity
-from qq_bot.pc.protocol import MAX_BINDINGS, JobReport, JobState
+from qq_bot.pc.pricing import Quote
+from qq_bot.pc.protocol import (
+    MAX_BINDINGS,
+    JobReport,
+    JobState,
+    JobUsage,
+    UsageBucket,
+)
 
 ALICE = Identity("bot1", "", "alice")
 BOB = Identity("bot1", "", "bob")
@@ -30,7 +38,9 @@ async def _add(db, device_id: int, identity: Identity) -> store.Binding:
     return binding
 
 
-def _new_job(binding: store.Binding, message_id: str = "m1") -> store.NewJob:
+def _new_job(
+    binding: store.Binding, message_id: str = "m1", *, is_ai: bool = False
+) -> store.NewJob:
     return store.NewJob(
         id=store.job_id_for("bot1", message_id),
         device_id=binding.device.id,
@@ -40,6 +50,7 @@ def _new_job(binding: store.Binding, message_id: str = "m1") -> store.NewJob:
         action="start",
         params={"keep": 3, "full": True},
         origin_msg_id=message_id,
+        is_ai=is_ai,
     )
 
 
@@ -61,6 +72,44 @@ async def _age(db, job_id: str, seconds: int) -> None:
         job_id,
         seconds,
     )
+
+
+def _usage(*, complete: bool = True) -> JobUsage:
+    return JobUsage(
+        version=1,
+        coverage="complete" if complete else "partial",
+        steps_seen=1 if complete else 2,
+        steps_counted=1,
+        buckets=[
+            UsageBucket(
+                provider="deepseek",
+                model="flash",
+                hour_utc="2026-12-27T03:00:00Z",
+                input_uncached=100,
+                input_cached=0,
+                cache_write=0,
+                output=50,
+                total=150,
+            )
+        ],
+    )
+
+
+def _quote_monkeypatch(
+    monkeypatch,
+    *,
+    amount: Decimal | None = Decimal("0.12"),
+    snapshot: dict[str, object] | None = None,
+) -> list[JobUsage | None]:
+    calls: list[JobUsage | None] = []
+    saved = {"version": 1, "status": "ok"} if snapshot is None else snapshot
+
+    def quote(usage: JobUsage | None) -> Quote:
+        calls.append(usage)
+        return Quote(amount_cny=amount, snapshot=saved)
+
+    monkeypatch.setattr(store.pricing, "quote_usage", quote)
+    return calls
 
 
 @pytest.mark.parametrize(
@@ -461,3 +510,260 @@ async def test_set_reply_only_touches_that_bindings_job(db) -> None:
     assert (first.reply_msg_id, second.reply_msg_id) == ("r1", "r2")
     assert second.reply_at >= first.reply_at
     assert second.origin_msg_id == "m1"
+
+
+async def test_disconnected_ai_job_keeps_stats_across_reports(db, monkeypatch) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    calls = _quote_monkeypatch(monkeypatch)
+    usage = _usage(complete=False)
+
+    running = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.RUNNING).model_copy(
+            update={"duration_ms": 1500, "usage": usage}
+        ),
+    )
+    assert running is not None
+    assert (running.duration_ms, running.usage) == (1500, usage)
+    assert (running.estimated_cost_cny, running.pricing_snapshot) == (None, None)
+
+    progress = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 2, JobState.RUNNING, "继续"),
+    )
+    assert progress is not None
+    assert (progress.duration_ms, progress.usage) == (1500, usage)
+
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 3, JobState.INTERRUPTED).model_copy(
+            update={"result": "断线前的结论"}
+        ),
+    )
+    assert done is not None
+    assert done.duration_ms == 1500
+    assert done.usage == usage
+    assert done.result == "断线前的结论"
+    assert calls == [usage]
+    assert done.estimated_cost_cny == Decimal("0.12")
+    assert done.pricing_snapshot == {"version": 1, "status": "ok"}
+
+
+async def test_duplicate_terminal_report_writes_once(db, monkeypatch) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    calls = _quote_monkeypatch(monkeypatch)
+    report = _report(job.id, 2, JobState.SUCCEEDED).model_copy(
+        update={"duration_ms": 2000, "usage": _usage(), "result": "完成"}
+    )
+
+    first = await store.apply_report(db, binding.device.id, report)
+    second = await store.apply_report(db, binding.device.id, report)
+
+    assert first is not None
+    assert second is None
+    assert len(calls) == 1
+    assert first.notify_state is store.NotifyState.PENDING
+    assert [j.id for j in await store.undelivered(db, "bot1")] == [job.id]
+    assert await store.get_job(db, job.id) == first
+
+
+async def test_terminal_state_cannot_be_replaced_by_later_report(
+    db, monkeypatch
+) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    usage = _usage()
+    calls = _quote_monkeypatch(
+        monkeypatch,
+        amount=Decimal("0.12"),
+        snapshot={"version": 1, "status": "ok"},
+    )
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.SUCCEEDED).model_copy(
+            update={"duration_ms": 1000, "usage": usage, "result": "成功"}
+        ),
+    )
+    assert done is not None
+
+    late = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 2, JobState.FAILED, "迟到").model_copy(
+            update={
+                "duration_ms": 9999,
+                "usage": _usage(complete=False),
+                "result": "失败",
+            }
+        ),
+    )
+
+    assert late is None
+    assert len(calls) == 1
+    [current] = await store.latest_jobs(db, ALICE)
+    assert current == done
+    assert (current.state, current.result) == (JobState.SUCCEEDED, "成功")
+    assert [j.id for j in await store.undelivered(db, "bot1")] == [job.id]
+
+
+async def test_non_ai_job_ignores_usage_and_duration(db, monkeypatch) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding)
+    await store.create_job(db, job)
+
+    def unexpected(usage: JobUsage | None) -> Quote:
+        msg = f"非 AI 任务不应计价: {usage}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(store.pricing, "quote_usage", unexpected)
+    await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.RUNNING).model_copy(
+            update={"duration_ms": 100, "usage": _usage()}
+        ),
+    )
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 2, JobState.SUCCEEDED).model_copy(
+            update={
+                "duration_ms": 500,
+                "usage": _usage(),
+                "result": "普通结果",
+            }
+        ),
+    )
+
+    assert done is not None
+    assert done.result == "普通结果"
+    assert done.is_ai is False
+    assert (done.duration_ms, done.usage) == (None, None)
+    assert (done.estimated_cost_cny, done.pricing_snapshot) == (None, None)
+
+
+async def test_old_job_row_without_ai_columns_is_readable(db) -> None:
+    binding = await _bind(db)
+    await db.execute(
+        "INSERT INTO pc_jobs (id, device_id, binding_id, program, title, action,"
+        " state, summary, origin_msg_id)"
+        " VALUES ('old', $1, $2, 'p', 't', 'a', 'succeeded', '旧结果', 'm')",
+        binding.device.id,
+        binding.id,
+    )
+
+    job = await store.get_job(db, "old")
+
+    assert job is not None
+    assert (job.summary, job.result, job.unverified) == ("旧结果", "", False)
+    assert job.is_ai is False
+    assert job.duration_ms is None
+    assert job.usage is None
+    assert job.estimated_cost_cny is None
+    assert job.pricing_snapshot is None
+    assert [item.id for item in await store.latest_jobs(db, ALICE)] == ["old"]
+
+
+async def test_server_estimate_is_frozen_for_display(db, monkeypatch) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    usage = _usage()
+    snapshot = {
+        "version": 1,
+        "status": "priced",
+        "buckets": [{"provider": "deepseek", "model": "flash"}],
+    }
+    calls = _quote_monkeypatch(
+        monkeypatch, amount=Decimal("1.2345678900"), snapshot=snapshot
+    )
+
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.SUCCEEDED).model_copy(
+            update={"duration_ms": 3000, "usage": usage, "result": "完成"}
+        ),
+    )
+
+    assert done is not None
+    assert calls == [usage]
+    assert done.is_ai is True
+    assert done.usage == usage
+    assert done.estimated_cost_cny == Decimal("1.2345678900")
+    assert done.pricing_snapshot == snapshot
+    assert await store.get_job(db, job.id) == done
+    assert await store.undelivered(db, "bot1") == [done]
+
+
+async def test_pricing_failure_keeps_report_and_usage(db, monkeypatch) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    usage = _usage()
+
+    def failing(usage: JobUsage | None) -> Quote:
+        msg = f"费率表不可用: {usage}"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(store.pricing, "quote_usage", failing)
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.FAILED).model_copy(
+            update={"duration_ms": 800, "usage": usage, "result": "失败结论"}
+        ),
+    )
+
+    assert done is not None
+    assert (done.result, done.duration_ms, done.usage) == ("失败结论", 800, usage)
+    assert done.estimated_cost_cny is None
+    assert done.pricing_snapshot == {
+        "version": 1,
+        "status": "error",
+        "reason": "pricing_failed",
+    }
+    assert done.notify_state is store.NotifyState.PENDING
+
+
+async def test_terminal_report_without_usage_downgrades_reused_usage(
+    db, monkeypatch
+) -> None:
+    binding = await _bind(db)
+    job = _new_job(binding, is_ai=True)
+    await store.create_job(db, job)
+    calls = _quote_monkeypatch(monkeypatch)
+    usage = _usage(complete=True)
+    partial = usage.model_copy(update={"coverage": "partial"})
+
+    running = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 1, JobState.RUNNING).model_copy(
+            update={"duration_ms": 1500, "usage": usage}
+        ),
+    )
+    assert running is not None
+    assert running.usage == partial
+
+    done = await store.apply_report(
+        db,
+        binding.device.id,
+        _report(job.id, 2, JobState.INTERRUPTED).model_copy(update={"result": "断线"}),
+    )
+
+    assert done is not None
+    assert done.duration_ms == 1500
+    assert done.usage == partial
+    assert calls == [partial]
+    assert done.estimated_cost_cny == Decimal("0.12")
+    assert done.pricing_snapshot == {"version": 1, "status": "ok"}

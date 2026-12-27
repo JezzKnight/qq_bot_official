@@ -41,9 +41,12 @@ from qq_bot.pc.link import (
 from qq_bot.pc.notify import (
     TIMED_STATES,
     UNVERIFIED,
+    display_title,
     format_duration,
     plain_text,
     result_text,
+    state_word,
+    terminal_stats,
     utc_now,
 )
 from qq_bot.pc.protocol import (
@@ -573,6 +576,7 @@ class PcService:
             action.name,
             resolved.params,
             origin_msg_id,
+            is_ai=action.prompt,
         )
         created = await store.create_job(self._pool, new_job)
         if created is store.JobCreation.DUPLICATE:
@@ -794,6 +798,13 @@ class PcService:
             return lines
         if job.state is JobState.PENDING:
             return [f"{job.title} 已下发 还没有进度"]
+        if job.is_ai:
+            text = f"上次 {display_title(job)} {state_word(job)}"
+            lines = [text, *terminal_stats(job)]
+            # 拒绝不走结果回报，原因只能在这里看到
+            if job.state is JobState.REJECTED and job.summary:
+                lines.append(job.summary)
+            return lines
         word = _PAST.get(job.state, job.state.value)
         if job.unverified and job.state is JobState.SUCCEEDED:
             word = UNVERIFIED

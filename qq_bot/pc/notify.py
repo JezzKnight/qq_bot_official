@@ -20,6 +20,7 @@ import re
 import weakref
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Protocol
@@ -34,7 +35,14 @@ from nonebot.adapters.qq.exception import (
 
 from qq_bot.pc import store
 from qq_bot.pc.link import BindOutcome
-from qq_bot.pc.protocol import BindingKind, JobState
+from qq_bot.pc.protocol import (
+    MAX_JOB_DURATION_MS,
+    TITLE_LIMIT,
+    BindingKind,
+    JobState,
+    JobUsage,
+    UsageBucket,
+)
 from qq_bot.platform.qqbot.reply import normalize_typing
 from qq_bot.platform.qqbot.sampling import skip_sampling
 
@@ -60,6 +68,7 @@ APPROVAL_MSG_SEQ = 110
 APPROVAL_RETRY_DELAYS = (5.0,)
 SEGMENT_LIMIT = 1000
 MAX_SEGMENTS = 3
+_MILLIS_PER_SECOND = 1000
 
 _DUPLICATE = frozenset({40054005})
 _AUDITING = frozenset({304023, 304024})
@@ -155,19 +164,155 @@ def format_duration(delta: timedelta) -> str:
     return f"{minutes} 分" if minutes else "不到 1 分钟"
 
 
-def _headline(job: store.Job, device_name: str, title: str) -> str:
+def _is_ai(job: store.Job) -> bool:
+    return job.is_ai
+
+
+def display_title(job: store.Job) -> str:
+    """AI 标题有显示上限；普通程序的标题保持原样。"""
+    return job.title[:TITLE_LIMIT] if _is_ai(job) else job.title
+
+
+def _format_duration_ms(milliseconds: int) -> str:
+    """毫秒四舍五入到秒，用于 AI 任务的耗时展示。"""
+    if milliseconds < _MILLIS_PER_SECOND:
+        return "不到 1 秒"
+    seconds = (milliseconds + 500) // 1000
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} 小时")
+    if minutes:
+        parts.append(f"{minutes} 分")
+    if secs or not parts:
+        padded = f"{secs:02d}" if (hours or minutes) and secs else str(secs)
+        parts.append(f"{padded} 秒")
+    return " ".join(parts)
+
+
+def _duration_text(job: store.Job) -> str:
+    """客户端时长优先；中断快照写至少，缺记录时用服务端时间并注明约。"""
+    raw = job.duration_ms
+    if raw is not None:
+        text = _format_duration_ms(raw)
+        if job.state in (JobState.INTERRUPTED, JobState.LOST) and text != "不到 1 秒":
+            return f"已运行至少 {text}"
+        return text
+    if job.state is JobState.LOST or job.finished_at is None:
+        return "未知"
+    delta = job.finished_at - job.created_at
+    if delta > timedelta(milliseconds=MAX_JOB_DURATION_MS):
+        return "未知"
+    milliseconds = max(int(delta.total_seconds() * 1000), 0)
+    text = _format_duration_ms(milliseconds)
+    return text if text == "不到 1 秒" else f"约 {text}"
+
+
+def _token_text(usage: JobUsage | None) -> str:
+    if usage is None or usage.coverage == "unknown":
+        return "Token 未知"
+    total = sum(bucket.total for bucket in usage.buckets)
+    if usage.coverage == "partial":
+        return f"已记录 {total:,} Token"
+    return f"{total:,} Token"
+
+
+def _rate_text(cached: int, total: int) -> str:
+    rate = (Decimal(cached) * 100 / Decimal(total)).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP
+    )
+    return f"{rate}%"
+
+
+def _input_total(bucket: UsageBucket) -> int | None:
+    """输入小计只在拆分齐全时给出；缺 cache_write 时从总量减输出推出。"""
+    if bucket.input_uncached is None or bucket.input_cached is None:
+        return None
+    if bucket.cache_write is not None:
+        return bucket.input_uncached + bucket.input_cached + bucket.cache_write
+    if bucket.output is not None:
+        return bucket.total - bucket.output
+    return None
+
+
+def _usage_details(usage: JobUsage | None) -> str:
+    """输入小计、命中率和输出都只取已校验的用量桶。"""
+    if usage is None or usage.coverage == "unknown" or not usage.buckets:
+        return ""
+    buckets = usage.buckets
+    parts: list[str] = []
+    inputs = [_input_total(bucket) for bucket in buckets]
+    if all(value is not None for value in inputs):
+        input_total = sum(value for value in inputs if value is not None)
+        cached_total = sum(
+            bucket.input_cached for bucket in buckets if bucket.input_cached is not None
+        )
+        heading = f"输入 {input_total:,}"
+        if input_total > 0:
+            heading += f"，其中缓存命中 {_rate_text(cached_total, input_total)}"
+        parts.append(heading)
+    if all(bucket.output is not None for bucket in buckets):
+        output_total = sum(
+            bucket.output for bucket in buckets if bucket.output is not None
+        )
+        parts.append(f"输出 {output_total:,}")
+    return " · ".join(parts)
+
+
+def _cost_text(job: store.Job) -> str:
+    value = job.estimated_cost_cny
+    if value is None or value < 0:
+        return "费用暂无法估算"
+    if value == 0:
+        amount = "¥0.00"
+    elif value < Decimal("0.01"):
+        amount = "不足 ¥0.01"
+    else:
+        rounded = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        amount = f"¥{rounded:.2f}"
+    partial = job.usage is not None and job.usage.coverage == "partial"
+    prefix = "已记录部分预估" if partial else "预估"
+    return f"{prefix} {amount}"
+
+
+def terminal_stats(job: store.Job) -> list[str]:
+    """AI 终态任务的统计行；普通程序或未终态返回空列表。"""
+    if not _is_ai(job) or not job.state.is_terminal:
+        return []
+    usage = job.usage
+    lines = [f"耗时 {_duration_text(job)} · {_token_text(usage)} · {_cost_text(job)}"]
+    details = _usage_details(usage)
+    if details:
+        lines.append(details)
+    return lines
+
+
+def state_word(job: store.Job) -> str:
+    """任务状态在通知与 /pc 查询里用同一个说法。"""
     word = _HEADLINES.get(job.state, job.state.value)
     if job.unverified and job.state is JobState.SUCCEEDED:
-        word = UNVERIFIED
+        return UNVERIFIED
+    return word
+
+
+def _headline(job: store.Job, device_name: str, title: str) -> str:
+    word = state_word(job)
     text = f"{device_name} {title} {word}"
+    # AI 任务的耗时统一由统计行给出，避免和标题重复
+    if _is_ai(job):
+        return text
     if job.state in TIMED_STATES and job.finished_at is not None:
         text += f" 用时 {format_duration(job.finished_at - job.created_at)}"
     return text
 
 
 def result_text(job: store.Job) -> str:
-    text = _headline(job, job.device_name, job.title)
-    return f"{text}\n{job.summary}" if job.summary else text
+    text = _headline(job, job.device_name, display_title(job))
+    lines = [text, *terminal_stats(job)]
+    if job.summary:
+        lines.append(job.summary)
+    return "\n".join(lines)
 
 
 def _inert(line: str) -> str:
@@ -179,19 +324,24 @@ def _inert(line: str) -> str:
     return _ORDERED_MARK.sub("\\1\uff0e", line)
 
 
-def _markdown(title: str, body: str) -> str:
+def _markdown(title: str, body: str, notes: tuple[str, ...] = ()) -> str:
     """``title`` 要已经处理过语法；正文每行一个列表项。"""
     items = [
         f"- {line}" for line in map(_inert, normalize_typing(body).splitlines()) if line
     ]
     head = f"**{title}**"
-    return "\n".join([head, "", *items]) if items else head
+    sections = [head]
+    if notes:
+        sections.append("\n".join(notes))
+    if items:
+        sections.append("\n".join(items))
+    return "\n\n".join(sections)
 
 
 def result_markdown(job: store.Job, prefix: str = "") -> str:
     """加粗的标题行，摘要每行一个列表项（单个换行会被 Markdown 合并）。"""
-    title = _headline(job, _inert(job.device_name), _inert(job.title))
-    return _markdown(f"{prefix}{title}", job.summary)
+    title = _headline(job, _inert(job.device_name), _inert(display_title(job)))
+    return _markdown(f"{prefix}{title}", job.summary, tuple(terminal_stats(job)))
 
 
 def split_result(text: str) -> list[str]:
@@ -230,22 +380,115 @@ class _Segment:
     title: str
     markdown_title: str
     body: str
+    notes: tuple[str, ...] = ()
+
+
+_RESERVED_LABEL = " 3/3"
+
+
+def _segment_fits(
+    job: store.Job,
+    title: str,
+    marked_title: str,
+    body: str,
+    notes: tuple[str, ...],
+) -> bool:
+    """Markdown 和纯文本在被动、群主动两种前缀下都不超过单段上限。"""
+    prefixes = ("",)
+    if job.identity.kind is BindingKind.GROUP:
+        prefixes = ("", f"标识 {job.identity.tail} ")
+    for prefix in prefixes:
+        lines = [f"{prefix}{title}{_RESERVED_LABEL}", *notes]
+        if body:
+            lines.append(body)
+        if len(plain_text(normalize_typing("\n".join(lines)))) > SEGMENT_LIMIT:
+            return False
+        marked = f"{_inert(prefix)} " if prefix else ""
+        markdown = _markdown(f"{marked}{marked_title}{_RESERVED_LABEL}", body, notes)
+        if len(markdown) > SEGMENT_LIMIT:
+            return False
+    return True
+
+
+def _fit_prefix(text: str, fits: Callable[[str], bool]) -> str:
+    """取放得下的最长前缀；优先在换行处断开。"""
+    if fits(text):
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(text[:middle]):
+            low = middle
+        else:
+            high = middle - 1
+    if low == 0:
+        return ""
+    cut = text.rfind("\n", 0, low + 1)
+    return text[:cut] if cut > 0 else text[:low]
+
+
+def _plan_bodies(
+    job: store.Job,
+    title: str,
+    marked_title: str,
+    body: str,
+    notes: tuple[str, ...],
+) -> tuple[list[str], int]:
+    """按每段预留标题和统计后的剩余长度切正文，返回各段和未装下的字数。"""
+    if not body.strip():
+        return [""], 0
+    chunks: list[str] = []
+    remaining = body.strip()
+    for index in range(MAX_SEGMENTS):
+        if not remaining:
+            break
+        notes_for = notes if index == 0 else ()
+
+        def fits(candidate: str, notes_for: tuple[str, ...] = notes_for) -> bool:
+            return _segment_fits(job, title, marked_title, candidate, notes_for)
+
+        chunk = _fit_prefix(remaining, fits)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining = remaining[len(chunk) :].lstrip("\n")
+    return chunks or [""], len(remaining)
 
 
 def _segments(job: store.Job) -> list[_Segment]:
-    """没有完整结论的任务就是一段摘要。"""
-    bodies = split_result(job.result) or [job.summary]
-    total = len(bodies)
-    names = (job.device_name, job.title)
-    inert = (_inert(job.device_name), _inert(job.title))
-    segments = []
-    for number, body in enumerate(bodies, start=1):
+    """结论分段；第一条放统计，超长时先舍去可选的命中率明细。"""
+    body = job.result if job.result.strip() else job.summary
+    title = display_title(job)
+    names = (job.device_name, title)
+    inert = (_inert(job.device_name), _inert(title))
+    first_title = _headline(job, *names)
+    first_marked = _headline(job, *inert)
+    stats = tuple(terminal_stats(job))
+    core = stats[:1]
+    if len(stats) > 1:
+        chunks_with, left_with = _plan_bodies(
+            job, first_title, first_marked, body, stats
+        )
+        chunks_without, left_without = _plan_bodies(
+            job, first_title, first_marked, body, core
+        )
+        if chunks_with == chunks_without and left_with <= left_without:
+            chunks, notes = chunks_with, stats
+        else:
+            chunks, notes = chunks_without, core
+    else:
+        chunks, _ = _plan_bodies(job, first_title, first_marked, body, core)
+        notes = core
+    total = len(chunks)
+    segments: list[_Segment] = []
+    for number, chunk in enumerate(chunks, start=1):
         label = f" {number}/{total}" if total > 1 else ""
         if number == 1:
-            title, marked = _headline(job, *names), _headline(job, *inert)
+            title, marked = first_title, first_marked
         else:
             title, marked = " ".join(names), " ".join(inert)
-        segments.append(_Segment(title + label, marked + label, body))
+        segment_notes = notes if number == 1 else ()
+        segments.append(_Segment(title + label, marked + label, chunk, segment_notes))
     return segments
 
 
@@ -424,13 +667,18 @@ class Notifier:
         msg_seq = RESULT_MSG_SEQ + index
 
         def forms_for(prefix: str) -> tuple[MessageSegment, MessageSegment]:
-            text = f"{prefix}{segment.title}"
+            lines = [f"{prefix}{segment.title}", *segment.notes]
             if segment.body:
-                text += f"\n{segment.body}"
+                lines.append(segment.body)
+            text = "\n".join(lines)
             marked = f"{_inert(prefix)} " if prefix else ""
             return (
                 MessageSegment.markdown(
-                    _markdown(marked + segment.markdown_title, segment.body)
+                    _markdown(
+                        marked + segment.markdown_title,
+                        segment.body,
+                        segment.notes,
+                    )
                 ),
                 MessageSegment.text(plain_text(normalize_typing(text))),
             )
