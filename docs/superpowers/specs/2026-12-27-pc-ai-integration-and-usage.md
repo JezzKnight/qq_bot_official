@@ -1,6 +1,6 @@
 # /pc ai 双端接入方案与变更记录
 
-**文档版本 0.3 · 2026-12-27 · 双端接入代码已提交到各自 `feat/pc-ai` 分支，离线回归与隔离数据库验证通过；真机、真实 QQ 和真实模型联调尚未执行。** 用户认可 Windows 客户端驱动 DSH、服务端估价并向 QQ 回报的总体分工。0.3 把 §6 的协议与服务端实现、客户端 DSH 插件、授权和统计接入正式分支（服务端 `e3c4bc8`、客户端 `4adc4ea`），验证证据和未完成项见 §11.5；后续仍按 §9–10 验收。
+**文档版本 0.4 · 2026-12-27 · 双端接入代码已提交，0.4 补充 P0 环境核对：本机 DSH 是桌面版自带 CLI 与 Node，当前客户端定位规则与配置契约校验均未适配；真机、真实 QQ 和真实模型联调尚未执行。** 用户认可 Windows 客户端驱动 DSH、服务端估价并向 QQ 回报的总体分工。0.3 把 §6 的协议与服务端实现、客户端 DSH 插件、授权和统计接入正式分支（服务端 `e3c4bc8`、客户端 `4adc4ea`），验证证据和未完成项见 §11.5；0.4 追加 §11.6 与 D09，记录桌面版自带运行环境的核对结果，后续仍按 §9–10 验收。
 
 **快速定位**
 
@@ -14,8 +14,8 @@
 
 | 对象 | 核对结果 | 后续从哪里接手 |
 | --- | --- | --- |
-| QQ 服务端 | 0.3 在独立工作区 `.worktrees/pc-ai` 的 `feat/pc-ai` 提交 `e3c4bc8`（父提交 `0fe7b88`），本地分支未推送。原主检出在 `feat/conversation-state`，有三份原有文档删除记录 | 从本工作区继续。旧设计 §13.1 中的 `feat/pc-remote` 是早期基线，实际 AI 工作按 `feat/pc-ai` 追踪 |
-| Windows 客户端 | 两端接入源码在独立 worktree `D:\Project\QQbot-Client-pc-ai` 的 `feat/pc-ai`：基线 `7584bea`，0.3 提交 `4adc4ea`。主检出 `D:\Project\QQbot-Client` 的 `main` 和 `docs/测试清单.md` 差异保持原样；该 worktree 无 `.venv`，用主检出的 `.venv` | 从这里继续真机联调。现有客户端已有 DSH 插件、整句任务字段、授权、统计与 UI；0.3 只验证到离线与替身层，见 §11.5 |
+| QQ 服务端 | 0.3 在独立工作区 `.worktrees/pc-ai` 的 `feat/pc-ai` 提交 `e3c4bc8`（父提交 `0fe7b88`）。0.4 已将本地分支（含 0.3 记录 `5c1c631` 及 0.4 记录提交）推送到 `qq_bot_official/feat/pc-ai`，替代 0.3 的“未推送”状态。原主检出在 `feat/conversation-state`，有三份原有文档删除记录 | 从本工作区继续。旧设计 §13.1 中的 `feat/pc-remote` 是早期基线，实际 AI 工作按 `feat/pc-ai` 追踪 |
+| Windows 客户端 | 两端接入源码在独立 worktree `D:\Project\QQbot-Client-pc-ai` 的 `feat/pc-ai`：基线 `7584bea`，0.3 提交 `4adc4ea`，0.4 已推送到 `origin/feat/pc-ai`。主检出 `D:\Project\QQbot-Client` 的 `main` 和 `docs/测试清单.md` 差异保持原样；该 worktree 无 `.venv`，用主检出的 `.venv` | 从这里继续真机联调。实际安装核对与当前定位器的差距见 §11.6；现有客户端已有 DSH 插件、整句任务字段、授权、统计与 UI，0.3 只验证到离线与替身层 |
 | 设计依据 | [电脑远程控制总设计](2026-12-24-pc-remote-design.md) §18、[DSH 桌面控制设计](2026-12-26-pc-dsh-desktop-design.md) §4–8、§11–13、客户端 `docs/测试清单.md` 的 B5、B6 | 原有的身份隔离、权限、启动、停止、通知约定继续生效。本轮新增统计与计价，并列出游戏实测与旧默认值的差别 |
 | Windows 实验 | DSH CLI、headless、CUA Windows 为 `0.3.0-rc.5`。记事本多文档汇总落盘后独立复算通过。Steam 启动游戏后，DSH 在游戏窗口里自行看图、切页、选编队、操作四回合并查看结算 | 实验证明本机能运行这些桌面任务。启动器与应答插件是临时实验版本。正式 pc_agent 降权、授权回传、数据库与真实 QQ 仍待联调 |
 
@@ -353,6 +353,8 @@ QQ 发起人
 
 **0.3 实施进度。** P2–P4 已实现并完成离线与隔离数据库验证（服务端 `e3c4bc8`、客户端 `4adc4ea`）。P0 已确认客户端来源和协议副本，但正式 rc.5 环境、权限和实时用量样本仍未复核；P1 已接通客户端与 DSH 链路，证据只到替身/离线层；P5 以及 T10–T12 所涉真机权限、安装包、真实 QQ 和实际模型调用未执行。不能把这两笔提交视为 P1 或 P5 的真机通过。
 
+**0.4 环境核对。** P0 仍待完成。2026-12-27 只读核查发现本机可用的是 DeepSeek Harness 桌面版自带的 CLI（0.3.0-rc.5）与 Node 24.22.3；自带 CLI 加载客户端 headless 补丁后的 `--dump-config` 退出码 0，且输出包含 CUA 插件和所需字段。当前 `locate` 却要求 PATH 上独立 npm 包布局的 `package.json`，从 PATH 取到的 Node 又是 24.15.0，因此按现状会先在此失败。即使修好定位，真实输出是 YAML，客户端 `_contract_confirmed` 先按 JSON 解析，且 `./approver.mjs` 在真实输出中已解析为 `file:///.../approver.mjs`，实测该函数返回 False。P1 前须同时适配定位、启动和配置校验到桌面自带运行环境。详见 §11.6，未放宽 Node 版本门槛。
+
 ### 9.3 部署、停用和回退
 
 1. 准备已核对的价格版本、模型映射和时区用例。移植旧客户端实现时，原部署配置、本机清单和凭据保留在用户机器上。新增权限开关首次安装默认关闭。
@@ -365,7 +367,7 @@ QQ 发起人
 
 ## 10. 验收清单与复现方法
 
-下表是后续开发的验收要求。0.3 的离线、隔离数据库和跳过项证据见 §11.5；除该节明确列为已验证的场景外，真机权限、Node 脚本、安装包、真实 QQ 和模型调用仍未验收。
+下表是后续开发的验收要求。0.3 的离线、隔离数据库和跳过项证据见 §11.5；0.4 的配置解析核对见 §11.6，它不使 T01–T12 的任何一项变为通过。除这些记录明确列为已验证的场景外，真机权限、Node 脚本、安装包、真实 QQ 和模型调用仍未验收。
 
 | 编号 | 环境与输入 | 应观察到什么 |
 | --- | --- | --- |
@@ -409,6 +411,7 @@ QQ 发起人
 | D06 | 0.1 · 0.3 已定位 | 客户端 C1–C4 交接记录与当前可见检出不同。先定位再决定复用范围；0.3 在 `D:\Project\QQbot-Client-pc-ai` 的 `feat/pc-ai@7584bea` 找到源码 | P0。已定位并按 D08 接入；见 §11.5 |
 | D07 | 0.2 · 0.3 已并入 | 用已确认方案 §6.1 做隔离试写，输出可审查补丁 | 首轮验证见 §11.4；0.3 已并入 `e3c4bc8` 与 `4adc4ea` |
 | D08 | 0.3 · 已实现，离线与隔离库已验证；真机未验 | 按 0.1–0.2 方案在两端接入：服务端校验、保存、冻结估价并统一展示；客户端 DSH 插件采集、授权、统计和 UI。价格版本 `2026-12-27-v1`，未知用量不猜价 | 证据见 §11.5；P1/P5 的真机权限、QQ 联调、安装包和真实模型调用仍待授权 |
+| D09 | 0.4 · 环境已核对，适配待实施 | 用户希望用户只安装客户端和 DSH，由 DSH 自带 Node；实测桌面版自带 Node 24.22.3，自带 CLI 加载客户端补丁能输出 CUA 字段。当前客户端却只认 PATH 上的 Node 和独立 npm 包的 `package.json`，且真实 `--dump-config` 为 YAML、审批插件显示为文件 URL，实测 `_contract_confirmed` 返回 False。因此不放宽 Node 版本门槛，后续把定位、启动和配置校验适配到桌面版自带运行环境 | P0/P1。适配后须重跑环境检查和真机授权。本次只写记录，未改代码，不能据此认为 P1 已通过 |
 
 ### 11.2 证据留存与接续约定
 
@@ -426,6 +429,7 @@ QQ 发起人
 | 2026-12-27 / 0.1 | 桌面任务已在独立环境跑通，用户要求经 QQ 接入并同时回报用时、Token、预估费用。原设计覆盖桌面授权和结论 | 记录 D01–D06，按 §9 推进。沿用旧版动作、授权及任务通知机制 | 服务端 `feat/pc-ai@0fe7b88`、客户端 `main@7584bea`。已核对本地和远端指针、用量、分支与 DSH 事件源码。计量协议、迁移、权限扩展和 J1 联调待实施 |
 | 2026-12-27 / 0.2 | 用户提出用 WSL DSH 承担编码，复用 Windows 上的官方 API。先检验安装、凭据、实际文件编辑和主控验收 | 增加 D07。用已确认方案 §6.1 的服务端用量协议做第一次隔离试写，避免依赖尚未定位的客户端 | 从 `feat/pc-ai@0fe7b88` 导出协议，交付两文件补丁。Windows 客户端基线同上。已完成局部离线验证，后续在正式工作区落地时复核协议副本，继续 P0–P5 |
 | 2026-12-27 / 0.3 | 0.3 接手后确认客户端源码在独立 worktree `feat/pc-ai@7584bea`，用户让主控接手并在离线验证、文档补齐后提交 | 增加 D08：按 §5–§7 在两端接入。服务端提交 `e3c4bc8`，客户端提交 `4adc4ea`；协议副本 SHA-256 一致；保留普通任务、历史行与未知费用降级 | 离线协议、计价、存储、通知、客户端回归及隔离数据库通过，详 §11.5。未做真机权限、Node 语法校验、安装包、真实 QQ 或模型调用；未推送 |
+| 2026-12-27 / 0.4 | 用户询问客户端是否只需安装 DSH 并绑定即可使用，并希望 DSH 自带 Node 解决环境；只读核对发现当前 `locate` 不识别桌面版安装布局，PATH 上的 Node 24.15.0 也不满足门槛。用户要求记录并推送 | 增加 D09：承认当前定位器和配置校验未适配，保持版本门槛，后续改用桌面版自带 CLI 与 Node，不让用户手工装 Node 或改 PATH。本记录随分支推送，0.3 的未推送状态被替代 | 仅记录环境事实和方向，无代码改动；自带 CLI 加载补丁的 `--dump-config` 退出 0 且出现 CUA 字段，但客户端 `_contract_confirmed` 实测返回 False；真机操作、模型调用与 QQ 未验。后续先做定位与配置校验适配再进入 P1 |
 
 后续条目复制以下模板。调整已有决定时，在相应 D 编号旁记下替代版本和正文位置，并保留本表旧记录。待补充的实际证据在外部验证完成后填入同一条记录。
 
@@ -460,3 +464,11 @@ QQ 发起人
 - **类型与脚本检查。** 客户端在 Windows 工作区用主检出 Python 显式运行 pyright 后为 1 error 0 warnings：唯一错误是未改的 `pc_agent/tray.py:217` 的既有参数类型错误，本轮改动文件零错误。服务端 pyright 因自带 nodeenv 缺 `libatomic.so.1` 未能运行；WSL 与客户端环境未找到 Node，`tests/test_dsh_scripts.py` 以“需要本地 Node”跳过，两个 `.mjs` 的 `node --check` 未执行。未执行正式 Windows 安装包、标准用户/管理员会话、锁屏与真实桌面操作测试，也未做真实 QQ 投递或任何付费模型调用。
 - **接续与回退。** 先在目标 Windows 机器的普通用户环境补跑 T10–T12 及真机授权、停止、重连，再用获授权的测试 QQ 和受控模型预算做 P5；确认后再处理旧客户端兼容与灰度。服务端先上 v018 迁移与估价，再上客户端；关闭新客户端 AI 总开关、停任务并确认终态后可停用；回退保留新列、快照与历史金额。尚未做生产部署、真实群发送或远端推送。
 - **工作区余项。** 客户端提交后 `git status` 仍显示 66 个修改，均为原有 index LF、工作区 CRLF 的换行噪声（`git diff --ignore-cr-at-eol --numstat HEAD` 无输出），未纳入提交；未改 PC 主检出的三份删除和客户端测试清单差异。本文此前未被跟踪且被 `docs/` 忽略；本次按交付物仅对这份文件执行 `git add -f`，不改忽略规则。
+
+### 11.6 P0 环境核对：桌面版自带运行环境与当前定位器（0.4，D09）
+
+- **结论与范围。** 用户提出客户端只要求安装 DeepSeek Harness 和客户端，Node 应由 DSH 自带解决。2026-12-27 只读核对本机安装的文件、版本命令、配置输出和客户端源码后确认：**可用的 DSH CLI 与 Node 已经随 DeepSeek Harness 桌面版安装，但当前客户端不会使用它们。** 当前 `locate` 从普通用户 PATH 找独立的 Node 与 npm 安装包；本机 PATH 的 Node 为 24.15.0，低于门槛，且桌面版 CLI 目录没有它要求的 `package.json`。按现有实现，环境检查会先在定位/版本处失败；即使只修定位，真实 `--dump-config` 输出也不满足当前 `_contract_confirmed`，见下两条。本次未运行真实模型、真实任务、QQ 联调或安装程序，也未改代码。
+- **本机实际安装。** `D:\DSH` 是 DeepSeek Harness 桌面版，版本 `0.3.0-rc.5`。`D:\DSH\resources\runtime\versions.json` 记录 Node `24.22.3`、pnpm `11.28.5`；`resources\runtime\primary-runtime\runtime.json` 记录 desktopVersion `0.3.0-rc.5`、node `24.22.3`、python `3.12.14`。`where dsh.cmd` 指向 `D:\DSH\resources\runtime\cli\bin\dsh.cmd`；`where node.exe` 指向 `D:\nodejs\node.exe`，其 `--version` 为 `v24.15.0`；桌面自带 `D:\DSH\resources\runtime\primary-runtime\dependencies\node\bin\node.exe --version` 为 `v24.22.3`。`dsh --version` 输出 `0.3.0-rc.5`。该 `dsh.cmd` 设置 `ELECTRON_RUN_AS_NODE=1`，由 `DeepSeek Harness.exe` 运行 `app.asar` 内的 `dsh-desktop-host/lib/cli.js`；`resources\runtime\cli\bin` 只有 `dsh.cmd`，没有 `node_modules\@deepseek-ai\dsh\package.json`。DSH 与桌面控制插件是同一桌面安装，早先实验的独立 npm CLI 已在测试后卸载。
+- **当前代码门槛。** 客户端 `pc_agent/plugins/dsh/locate.py:22-24` 固定 `DSH_PACKAGE = "@deepseek-ai/dsh"`、`DSH_VERSION = "0.3.0-rc.5"`、`NODE_RANGE = "^24.22.3 || >=26.13.1"`；`supports_node`（119–129 行）只接受 24≥22.3、26≥13.1 或更高主版本。`locate`（214–231 行）在 PATH 找到 `node.exe` 和 `dsh.cmd` 后，硬性读取 `dsh.cmd` 同级的 `node_modules/@deepseek-ai/dsh/package.json`，从中读取入口和版本。当前代码没有适配桌面版这种包在 `app.asar`、Node 在桌面安装目录内的布局。`session.py:178-196` 的 `_contract_confirmed` 先用 `json.loads` 解析配置输出，再要求字符串中包含 `./approver.mjs` 和 CUA 插件名、禁用指定工具，并有 `blockSystemInput=true`、`approvalTimeoutMs=200000`、`timeoutMs=240000`。
+- **兼容性证据。** 在 Windows 用桌面版 CLI 执行 `dsh --profile headless --patch D:\Project\QQbot-Client-pc-ai\pc_agent\plugins\dsh\assets\headless.yml --dump-config`，退出码 0；纯 stdout 为 YAML（首行 `# == @deepseek-ai/dsh-base`），不是 JSON。输出包含 `@deepseek-ai/dsh-cua`、`@deepseek-ai/dsh-cua/runtime-group`、`@deepseek-ai/dsh-computer-use`、`@deepseek-ai/dsh-cua-windows`、`stdio-cua-consent`，以及 `blockSystemInput: true`、`agentPreset: ptc`、`approvalTimeoutMs: 200000`、嵌套的 `timeoutMs: 240000`。审批插件的 `name` 实际显示为 `file:///D:/Project/QQbot-Client-pc-ai/pc_agent/plugins/dsh/assets/approver.mjs`，输出中没有字面量 `./approver.mjs`。用客户端虚拟环境调用其 `_contract_confirmed` 校验这份真实输出，结果为 `False`。未加载该补丁的默认 headless 输出没有这些 CUA 条目。该结果证明桌面版 CLI 能加载客户端补丁并解析出 CUA 配置，但还不通过客户端当前的环境检查；不代表真实桌面任务、授权或模型调用通过。
+- **决定与下一步（D09）。** 保持 Node 门槛，不用 24.15.0 替代；P1 前修改客户端的定位、启动与配置校验：识别 DSH 桌面版安装，改用其自带 CLI 与 Node 24.22.3，并核实普通权限会话、受保护路径和版本记录。配置校验需要适配真实输出格式，并核对解析后的审批插件标识，不能把这些实际差异继续当作契约已通过。具体启动方式和安全参数在实现时定，不能直接把 PATH 上的批处理文件当作可信命令执行。适配后先重跑环境检查，再做经授权的真机任务。用户无需手工装 Node 或改 PATH；仍需要登录 DSH 模型、绑定设备、开启客户端 AI 开关并完成逐次授权。本记录不改变 0.3 的离线结论，也不把 P0/P1 标为通过。
