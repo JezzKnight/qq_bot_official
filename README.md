@@ -40,9 +40,13 @@ QQ | Bot <AppID> connected
 | `DATABASE_URL` | PostgreSQL 一行连接串（`postgresql://user:password@host:5432/db`，特殊字符需 URL 编码）|
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
+| `PERCEPTION_BASE_URL` / `PERCEPTION_API_KEY` / `PERCEPTION_MODEL` | 群聊接话判断、关键词分类和过渡句。三项缺一时保留规则判断，模糊情况跳过，过渡句使用兜底文本 |
+| `VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL` | 静态图、动图、表情包和视频共用的视觉模型 |
 | `BILIBILI_COOKIE` | B 站登录 Cookie（AI 字幕需要；至少 `SESSDATA=...`）|
 | `VIDEO_UNDERSTANDING_ENABLED` | 视频理解总开关：`true` 解析视频（工具 + 后台任务）；其余参数见 `config/video.yaml` |
 | `AUTO_CONVERSATION_ENABLED` | 对话拉起总开关：`true` 自动接话；`false` 只响应 @bot/私聊 |
+
+`/model` 只切换当前会话的对话模型。感知和视觉各自填写 OpenAI 兼容根地址、密钥及平台实际模型 ID，示例见 `.env.example`。修改后重启进程，Docker 部署需重建容器以加载新环境变量。
 
 ## 结构
 
@@ -85,7 +89,7 @@ prompts/chat/           # chain.yaml + 各模块
 /pc run <程序> [动作] [参数=值] [@电脑]
 /pc ai [@电脑] <一句话>                让电脑上的 AI 操作桌面，要先在客户端里开启
 /pc allow <码>、/pc deny <码>          回答 AI 的询问
-/pc stop [@电脑]
+/pc stop [程序] [@电脑]                停任务，或关掉开着的程序
 /pc shot [@电脑]                       看当前屏幕，要先在客户端里开启
 /pc unbind <电脑>                      只解除你在当前会话的绑定
 /pc help [程序]
@@ -167,6 +171,20 @@ sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' qqbot)" -n ss -tn 'sport =
 3. 在客户端里取配对码，到群里或私聊发 `/pc bind <配对码>`，回电脑上点确认。
 4. 在客户端里添加程序、设置它的位置、勾选允许远程执行的动作。AALC 还要按客户端 README 改它自己的几项设置。
 5. 电脑不要自动睡眠、不要自动锁屏。
+
+### 程序的启动、状态与关闭
+
+启动一个程序和程序是否开着是两件事：
+
+- `/pc run <程序>`：启动完就结束，直接回“已启动”，之后没有“跑完了”，也不占任务位置（AALC 在跑时照样能启动别的程序）。“已启动”只表示进程拉起来了，随后闪退不会提醒。
+- `/pc`：多一行“开着 <程序>”，列出按 exe 完整路径认出的、还开着的程序（含手动打开的），最多晚 10 秒。
+- `/pc stop <程序>`：关掉它。要先在客户端里给这个程序勾选“关闭”（默认不勾选，已有的程序要编辑一次）。会先请求关闭窗口，5 秒后强制结束，手动打开的实例也一起关，没保存的内容可能丢。
+- `/pc stop` 不带名字仍只停任务。
+- 需要“结束后通知”的程序（备份脚本之类），在客户端里勾选单独的动作“启动并等它结束”，原来的同名配置项已去掉。
+- 别的会话（包括同一个人的另一个群或私聊）启动的程序，这里看不到也关不掉；两个会话都启动过的，只能在电脑上关。
+- 用启动器打开的程序，在客户端里填“实际运行的程序”，否则认不出开着。不要对 `python.exe`、`cmd.exe` 这类多个程序共用的 exe 开启“关闭”。
+
+> 当前状态：服务端已实现；客户端代码在 `pc_agent` 的 `feat/pc-program-status` 分支，pytest 未跑，联调和真机未做。先更新服务端再更新客户端。设计见 `docs/superpowers/specs/2026-12-26-pc-program-status-design.md`。
 
 ### 结果回报与群消息实测
 

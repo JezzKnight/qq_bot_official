@@ -104,6 +104,20 @@ def test_no_default_lists_actions() -> None:
     assert _error("two", (program,)) == "two 要写动作 可选 check clean"
 
 
+def test_bare_program_never_picks_instant_close() -> None:
+    close = ActionInfo(
+        name="close", title="关闭", description="关掉它", default=False, instant=True
+    )
+    program = ProgramInfo(
+        name="app", title="应用", ready=True, note="", actions=[close]
+    )
+    assert _error("app", (program,)) == "app 要关掉它请发 /pc stop app"
+    assert _error("app mode=full", (program,)) == "app 要关掉它请发 /pc stop app"
+    result = resolve((program,), ["app", "close"])
+    assert isinstance(result, ResolvedAction)
+    assert result.action.name == "close"
+
+
 def test_unreported_action_cannot_be_used() -> None:
     program = ProgramInfo(name="none", title="无", ready=True, note="", actions=[])
     assert _error("none", (program,)) == "none 没有开启任何动作 先在电脑上开启"

@@ -17,14 +17,13 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from qq_bot.ai.types import ChatMessage
-from qq_bot.services.client_factory import api_model_name, get_client_for_model
+from qq_bot.services.client_factory import get_perception_client
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
-JUDGE_MODEL = "deepseek-v41-flash"
 JUDGE_TIMEOUT_SEC = 1.5
 JUDGE_MAX_CHARS = 500
 
@@ -107,7 +106,10 @@ async def judge_in_window(
 ) -> JudgeAction:
     """判定一条 AWAKE 消息；任何异常都退化成 PASS（留在窗口）。"""
     try:
-        client = await get_client_for_model(JUDGE_MODEL)
+        target = await get_perception_client()
+        if target is None:
+            return JudgeAction.PASS
+        client, model = target
         response = await asyncio.wait_for(
             client.chat(
                 messages=[
@@ -117,7 +119,7 @@ async def judge_in_window(
                         content=_user_block(text, speaker, recent, bot_last),
                     ),
                 ],
-                model=api_model_name(JUDGE_MODEL),
+                model=model,
                 temperature=0.0,
                 max_tokens=8,
                 reasoning_effort="none",

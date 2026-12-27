@@ -97,6 +97,7 @@ SERVER_MESSAGES = [
         params={"keep": 1, "flag": True, "mode": "full"},
         expires_at=1030.0,
         source=SOURCE,
+        binding_id=3,
     ),
     p.Stop(job_id="j1", source=SOURCE),
     p.ApprovalResult(
@@ -298,6 +299,7 @@ def _run(**extra: object) -> str:
         "params": {},
         "expires_at": 1,
         "source": {"kind": "private", "tail": "a1b2c3"},
+        "binding_id": 3,
     }
     return json.dumps(data | extra)
 
@@ -354,6 +356,7 @@ def test_constructing_an_oversized_run_does_not_echo_the_prompt() -> None:
             prompt="密" * 2001,
             expires_at=1.0,
             source=SOURCE,
+            binding_id=3,
         )
     assert "密" not in str(caught.value)
 
@@ -397,4 +400,30 @@ def test_only_known_decisions_are_accepted(decision) -> None:
         }
     )
     with pytest.raises(p.ProtocolError, match="decision"):
+        p.parse_server_message(frame)
+
+
+def test_program_status_fields_default_and_roundtrip() -> None:
+    action = p.ActionInfo(name="start", title="启动", description="", default=True)
+    program = p.ProgramInfo(name="x", title="X", ready=True, note="")
+    assert (action.instant, program.running, program.opened_by) == (False, None, [])
+    full = program.model_copy(
+        update={
+            "running": True,
+            "opened_by": [3, 4],
+            "actions": [action.model_copy(update={"instant": True})],
+        }
+    )
+    parsed = p.parse_client_message(p.Programs(programs=[full]).model_dump_json())
+    assert parsed == p.Programs(programs=[full])
+    assert p.CLOSE_ACTION == "close"
+
+
+def test_run_requires_binding_id() -> None:
+    frame = (
+        '{"type": "run", "job_id": "j", "program": "x", "action": "a",'
+        ' "params": {}, "expires_at": 1,'
+        ' "source": {"kind": "private", "tail": "a"}}'
+    )
+    with pytest.raises(p.ProtocolError, match="binding_id"):
         p.parse_server_message(frame)

@@ -39,19 +39,19 @@ def test_fast_kind_leaves_ambiguous_to_model() -> None:
 
 @pytest.mark.asyncio
 async def test_classify_uses_fast_path_without_network(monkeypatch) -> None:
-    async def boom(_model: str) -> None:
+    async def boom() -> None:
         raise AssertionError
 
-    monkeypatch.setattr(relevance, "get_client_for_model", boom)
+    monkeypatch.setattr(relevance, "get_perception_client", boom)
     assert await relevance.classify("大肥鱼 在吗", "大肥鱼") is KeywordKind.CALL
 
 
 @pytest.mark.asyncio
 async def test_classify_fails_closed_to_homonym(monkeypatch) -> None:
-    async def boom(_model: str) -> None:
+    async def boom() -> None:
         raise RuntimeError
 
-    monkeypatch.setattr(relevance, "get_client_for_model", boom)
+    monkeypatch.setattr(relevance, "get_perception_client", boom)
     kind = await relevance.classify("今天大肥鱼没说话", "大肥鱼")
     assert kind is KeywordKind.HOMONYM
 
@@ -62,10 +62,10 @@ async def test_classify_parses_model_label(monkeypatch) -> None:
         async def chat(self, **_kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(content="about")
 
-    async def fake_get_client(_model: str) -> FakeClient:
-        return FakeClient()
+    async def fake_get_client() -> tuple[FakeClient, str]:
+        return FakeClient(), "test-model"
 
-    monkeypatch.setattr(relevance, "get_client_for_model", fake_get_client)
+    monkeypatch.setattr(relevance, "get_perception_client", fake_get_client)
     kind = await relevance.classify("今天大肥鱼没说话", "大肥鱼")
     assert kind is KeywordKind.ABOUT
 
@@ -76,10 +76,10 @@ async def test_transition_cleans_quotes_and_prefix(monkeypatch) -> None:
         async def chat(self, **_kwargs: object) -> SimpleNamespace:
             return SimpleNamespace(content="「回复：在说我啥呢？」")
 
-    async def fake_get_client(_model: str) -> FakeClient:
-        return FakeClient()
+    async def fake_get_client() -> tuple[FakeClient, str]:
+        return FakeClient(), "test-model"
 
-    monkeypatch.setattr(relevance, "get_client_for_model", fake_get_client)
+    monkeypatch.setattr(relevance, "get_perception_client", fake_get_client)
     text = await relevance.generate_transition(
         keyword="大肥鱼", text="我觉得我的大肥鱼更牛逼", nick="小明"
     )
@@ -92,10 +92,10 @@ async def test_transition_returns_none_on_failure(monkeypatch) -> None:
         async def chat(self, **_kwargs: object) -> None:
             raise TimeoutError
 
-    async def fake_get_client(_model: str) -> FakeClient:
-        return FakeClient()
+    async def fake_get_client() -> tuple[FakeClient, str]:
+        return FakeClient(), "test-model"
 
-    monkeypatch.setattr(relevance, "get_client_for_model", fake_get_client)
+    monkeypatch.setattr(relevance, "get_perception_client", fake_get_client)
     assert (
         await relevance.generate_transition(
             keyword="大肥鱼", text="今天大肥鱼没说话", nick="小明"

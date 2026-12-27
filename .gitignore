@@ -170,5 +170,5 @@ backup/
 /docker-compose.yaml
 /docker-compose.yml
 
-# 测试等临时文件
+# 测试等本地临时文件
 .tmp/

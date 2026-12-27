@@ -1,6 +1,6 @@
 """关键词触发的语境判定与过渡句生成（P2，规格 §6.9）。
 
-名字出现时先走规则快路，剩下的歧义交给 flash 分类；分类失败一律当成
+名字出现时先走规则快路，剩下的歧义交给感知模型分类；分类失败一律当成
 ``HOMONYM``（宁可不动）。过渡句也由模型生成，失败回退兜底句。
 """
 
@@ -16,16 +16,14 @@ from typing import TYPE_CHECKING, Any
 from prompts.loader import PromptLoader
 from prompts.renderer import PromptRenderer
 from qq_bot.ai.types import ChatMessage
-from qq_bot.services.client_factory import api_model_name, get_client_for_model
+from qq_bot.services.client_factory import get_perception_client
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
-CLASSIFY_MODEL = "deepseek-v41-flash"
 CLASSIFY_TIMEOUT_SEC = 2.0
-TRANSITION_MODEL = "deepseek-v41-flash"
 TRANSITION_TIMEOUT_SEC = 2.5
 TRANSITION_MAX_CHARS = 60
 CLASSIFY_MAX_CHARS = 500
@@ -117,12 +115,15 @@ def fast_kind(  # noqa: PLR0911
 async def classify(
     text: str, keyword: str, *, timeout: float = CLASSIFY_TIMEOUT_SEC
 ) -> KeywordKind:
-    """语境分类：规则优先，剩余歧义交 flash；任何失败都按 HOMONYM 处理。"""
+    """语境分类：规则优先，剩余歧义交感知模型；任何失败都按 HOMONYM 处理。"""
     fast = fast_kind(text, keyword)
     if fast is not None:
         return fast
     try:
-        client = await get_client_for_model(CLASSIFY_MODEL)
+        target = await get_perception_client()
+        if target is None:
+            return KeywordKind.HOMONYM
+        client, model = target
         messages = [
             ChatMessage(role="system", content=_classifier_prompt(keyword)),
             ChatMessage(
@@ -135,7 +136,7 @@ async def classify(
         response = await asyncio.wait_for(
             client.chat(
                 messages=messages,
-                model=api_model_name(CLASSIFY_MODEL),
+                model=model,
                 temperature=0.0,
                 max_tokens=8,
                 reasoning_effort="none",
@@ -164,6 +165,10 @@ async def generate_transition(  # noqa: PLR0913 —— 生成过渡句需要这�
 ) -> str | None:
     """按人设生成 ``ABOUT`` 的过渡句；失败返回 ``None``（调用方用兜底句）。"""
     try:
+        target = await get_perception_client()
+        if target is None:
+            return None
+        client, model = target
         template = _loader.load("chat/keyword_transition.md")
         prompt = _renderer.render(
             template,
@@ -180,11 +185,10 @@ async def generate_transition(  # noqa: PLR0913 —— 生成过渡句需要这�
             ),
             ChatMessage(role="user", content="（按系统指令，只输出你要说的话）"),
         ]
-        client = await get_client_for_model(TRANSITION_MODEL)
         response = await asyncio.wait_for(
             client.chat(
                 messages=messages,
-                model=api_model_name(TRANSITION_MODEL),
+                model=model,
                 temperature=0.8,
                 max_tokens=200,
                 reasoning_effort="none",
