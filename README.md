@@ -41,7 +41,9 @@ QQ | Bot <AppID> connected
 | `STICKERS_DIR` | 表情包目录 |
 | `DEEPSEEK_API_KEY` / `GLM_API_KEY` | 模型与搜索密钥 |
 | `PERCEPTION_BASE_URL` / `PERCEPTION_API_KEY` / `PERCEPTION_MODEL` | 群聊接话判断、关键词分类和过渡句。三项缺一时保留规则判断，模糊情况跳过，过渡句使用兜底文本 |
-| `VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL` | 静态图、动图、表情包和视频共用的视觉模型 |
+| `VISION_BASE_URL` / `VISION_API_KEY` / `VISION_MODEL` | 视频、回复时看引用图和私聊图用的视觉模型 |
+| `STICKER_VISION_BASE_URL` / `STICKER_VISION_API_KEY` / `STICKER_VISION_MODEL` | 后台群图片采集（表情包识图）用的视觉模型；三项全空时沿用 `VISION_*`，只填一部分时采集不启动 |
+| `STICKER_COLLECTION_ENABLED` | 表情包收集开关，默认 `true`；`false` 时不下载、不分析、不新增表情包，群图片在需要回复时当场识图，已收集的仍可发送 |
 | `BILIBILI_COOKIE` | B 站登录 Cookie（AI 字幕需要；至少 `SESSDATA=...`）|
 | `VIDEO_UNDERSTANDING_ENABLED` | 视频理解总开关：`true` 解析视频（工具 + 后台任务）；其余参数见 `config/video.yaml` |
 | `AUTO_CONVERSATION_ENABLED` | 对话拉起总开关：`true` 自动接话；`false` 只响应 @bot/私聊 |

@@ -8,7 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 from prompts.service import prompt_service
 from qq_bot.ai.types import ChatMessage, ImageData, ModelRequestError
-from qq_bot.services.client_factory import get_vision_client
+from qq_bot.services.client_factory import (
+    get_sticker_vision_client,
+    get_vision_client,
+)
 
 if TYPE_CHECKING:
     from .animation import PreparedMedia
@@ -116,10 +119,14 @@ def _normalize_result(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def analyze_media(
-    prepared: PreparedMedia, *, context: str = ""
+    prepared: PreparedMedia, *, context: str = "", sticker: bool = False
 ) -> dict[str, Any]:
-    """一次视觉模型请求完成贴纸分析；非法响应或传输错误向上抛出。"""
-    client, model = await get_vision_client()
+    """一次视觉模型请求完成贴纸分析；非法响应或传输错误向上抛出。
+
+    ``sticker=True`` 表示后台群图片采集，走 STICKER_VISION_* 那套配置。
+    """
+    get_client = get_sticker_vision_client if sticker else get_vision_client
+    client, model = await get_client()
     system_prompt = prompt_service.get_agent_prompt("sticker")
     user_prompt = _build_user_prompt(prepared, context)
     images = [

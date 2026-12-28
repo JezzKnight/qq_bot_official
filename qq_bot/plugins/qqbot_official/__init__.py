@@ -49,6 +49,7 @@ from qq_bot.services.media_collection import (
     schedule_media,
     shutdown_media_workers,
     start_media_workers,
+    sticker_collection_enabled,
 )
 from qq_bot.services.memory_compress import schedule_compress
 from qq_bot.services.memory_writing import get_memory
@@ -106,6 +107,7 @@ driver = get_driver()
 @driver.on_startup
 async def _sync_stickers_on_startup() -> None:
     """QQ 模式不加载 ai_chat 插件，启动时手动同步表情库，保证 send_sticker 可用。"""
+    sticker_collection_enabled()  # 开关值非法时直接启动失败
     try:
         count = await sync_stickers()
         logger.info("QQ 模式表情包库已同步：%s 个", count)

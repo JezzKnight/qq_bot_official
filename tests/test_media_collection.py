@@ -99,7 +99,10 @@ def _incoming(group: str, uid: str, data: bytes) -> Incoming:
 def _patch_collection(
     monkeypatch, tmp_path, vision, *, cfg: VideoConfig | None = None
 ) -> None:
+    monkeypatch.delenv("STICKER_COLLECTION_ENABLED", raising=False)
     monkeypatch.setattr(media_collection, "vision_configured", lambda: True)
+    monkeypatch.setattr(media_collection, "sticker_vision_configured", lambda: True)
+    monkeypatch.setattr(media_collection, "sticker_vision_config_error", lambda: None)
     monkeypatch.setattr(
         media_collection, "get_video_config", lambda: cfg or VideoConfig()
     )
@@ -381,6 +384,7 @@ async def test_no_vision_config_skips_collection_and_returns_unavailable(
     data = _png("orange")
     vision = AsyncMock()
     monkeypatch.setattr(media_collection, "vision_configured", lambda: False)
+    monkeypatch.setattr(media_collection, "sticker_vision_configured", lambda: False)
     monkeypatch.setattr(media_collection, "get_video_config", VideoConfig)
     monkeypatch.setattr(media_collection, "stickers_dir", lambda: tmp_path)
     monkeypatch.setattr(media_collection, "analyze_media", vision)
@@ -445,7 +449,7 @@ async def test_media_for_reply_times_out_pending_without_cancelling_shared_analy
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def slow_vision(prepared, *, context=""):  # noqa: ARG001 -- 模拟视觉接口
+    async def slow_vision(prepared, *, context="", sticker=False):  # noqa: ARG001 -- 模拟视觉接口
         started.set()
         await release.wait()
         return _analysis(reusable=False)
@@ -506,3 +510,107 @@ async def test_ingest_cancellation_propagates_without_registering(
     finally:
         release.set()
         await media_collection.shutdown_media_workers()
+
+
+def _set_vision_env(monkeypatch, prefix: str, *, model: str = "m") -> None:
+    monkeypatch.setenv(f"{prefix}_BASE_URL", "https://models.example/v1")
+    monkeypatch.setenv(f"{prefix}_API_KEY", "unit-test")
+    monkeypatch.setenv(f"{prefix}_MODEL", model)
+
+
+def _patch_env_collection(monkeypatch, tmp_path, vision, *, configured: tuple) -> None:
+    """按真实环境变量决定配置是否可用，只替换文件目录与识图请求。"""
+    monkeypatch.delenv("STICKER_COLLECTION_ENABLED", raising=False)
+    for prefix in ("VISION", "STICKER_VISION"):
+        for key in ("BASE_URL", "API_KEY", "MODEL"):
+            monkeypatch.setenv(f"{prefix}_{key}", "")
+    for prefix in configured:
+        _set_vision_env(monkeypatch, prefix)
+    monkeypatch.setattr(media_collection, "get_video_config", VideoConfig)
+    monkeypatch.setattr(media_collection, "stickers_dir", lambda: tmp_path)
+    monkeypatch.setattr(media_collection, "analyze_media", vision)
+
+
+async def _assert_answered_without_collecting(repo, tmp_path, vision) -> None:
+    data = _png("teal")
+    message_id = await _message(repo, "group-off", "u1", "off")
+    incoming = _incoming("group-off", "u1", data)
+    media_collection.start_media_workers(repo)
+    try:
+        assert media_collection.schedule_media(repo, incoming, message_id) == []
+        vision.assert_not_awaited()
+        notes = await media_collection.media_for_reply(repo, incoming, message_id)
+        assert notes[0]["analysis_status"] == "completed"
+        assert notes[0]["visual_summary"] == "红色变蓝色"
+        vision.assert_awaited_once()
+        assert vision.await_args.kwargs.get("sticker", False) is False
+        assert not (tmp_path / "collected").exists()
+        for table in ("media_assets", "message_media", "stickers"):
+            assert await repo.pool.fetchval(f"SELECT count(*) FROM {table}") == 0
+    finally:
+        await media_collection.shutdown_media_workers()
+
+
+@pytest.mark.parametrize("value", ["false", "0", "no", " OFF "])
+async def test_disabled_collection_analyzes_on_reply_only(
+    repo, tmp_path, monkeypatch, value
+):
+    vision = AsyncMock(return_value=_analysis(reusable=True))
+    _patch_env_collection(monkeypatch, tmp_path, vision, configured=("VISION",))
+    monkeypatch.setenv("STICKER_COLLECTION_ENABLED", value)
+    claim = AsyncMock(side_effect=AssertionError("关闭后不应启动 worker"))
+    monkeypatch.setattr(media_repository, "claim_asset", claim)
+    await _assert_answered_without_collecting(repo, tmp_path, vision)
+    claim.assert_not_awaited()
+
+
+async def test_partial_sticker_config_does_not_collect_and_logs_missing(
+    repo, tmp_path, monkeypatch, caplog
+):
+    vision = AsyncMock(return_value=_analysis(reusable=True))
+    _patch_env_collection(monkeypatch, tmp_path, vision, configured=("VISION",))
+    monkeypatch.setenv("STICKER_VISION_MODEL", "only-model")
+    await _assert_answered_without_collecting(repo, tmp_path, vision)
+    assert "STICKER_VISION_API_KEY" in caplog.text
+
+
+async def test_sticker_config_alone_collects_but_cannot_read_private_images(
+    repo, tmp_path, monkeypatch
+):
+    data = _png("navy")
+    digest = hashlib.sha256(data).hexdigest()
+    vision = AsyncMock(return_value=_analysis(reusable=True))
+    _patch_env_collection(monkeypatch, tmp_path, vision, configured=("STICKER_VISION",))
+    message_id = await _message(repo, "group-s", "u1", "s")
+    try:
+        notes = await media_collection.media_for_reply(
+            repo, _incoming("group-s", "u1", data), message_id
+        )
+        await _wait_completed(repo, digest)
+        assert notes[0]["asset_sha256"] == digest
+        assert vision.await_args.kwargs["sticker"] is True
+        assert len(await repo.list_stickers()) == 1
+        private = _incoming_refs(
+            None, "u2", [MediaRef(kind="image", data=_png("gray"))], text="私聊"
+        )
+        private_notes = await media_collection.media_for_reply(repo, private, None)
+        assert private_notes[0]["analysis_status"] == "unavailable"
+        assert "未配置" in private_notes[0]["visual_summary"]
+        vision.assert_awaited_once()
+    finally:
+        await media_collection.shutdown_media_workers()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("", True), ("true", True), ("1", True), ("on", True), ("off", False)],
+)
+def test_sticker_collection_switch_values(monkeypatch, raw, expected):
+    monkeypatch.setenv("STICKER_COLLECTION_ENABLED", raw)
+    assert media_collection.sticker_collection_enabled() is expected
+
+
+def test_sticker_collection_switch_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv("STICKER_COLLECTION_ENABLED", "flase")
+    with pytest.raises(ValueError, match="STICKER_COLLECTION_ENABLED"):
+        media_collection.sticker_collection_enabled()

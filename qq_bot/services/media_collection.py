@@ -18,7 +18,11 @@ from qq_bot.media.analysis import analyze_media
 from qq_bot.media.animation import PreparedMedia, prepare_media
 from qq_bot.media.download import download_original
 from qq_bot.memory import media_repository
-from qq_bot.services.client_factory import vision_configured
+from qq_bot.services.client_factory import (
+    sticker_vision_config_error,
+    sticker_vision_configured,
+    vision_configured,
+)
 from qq_bot.video.config import VideoConfig, get_video_config
 
 from .sticker_sync import refresh_catalog, stickers_dir
@@ -31,6 +35,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_ENV_COLLECTION_ENABLED = "STICKER_COLLECTION_ENABLED"
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
 _IDLE_SECONDS = 0.5
 _NOTE_POLL_SECONDS = 0.05
 _MAX_CONTEXT_MESSAGES = 5
@@ -165,11 +172,31 @@ def _on_ingest_done(
         _state.wake.set()
 
 
+def sticker_collection_enabled() -> bool:
+    """后台群图片采集总开关，默认开。"""
+    raw = os.getenv(_ENV_COLLECTION_ENABLED, "").strip().lower()
+    if not raw or raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    msg = f"{_ENV_COLLECTION_ENABLED} 必须是布尔值（true/false）: {raw!r}"
+    raise ValueError(msg)
+
+
+def _collection_available() -> bool:
+    return sticker_collection_enabled() and sticker_vision_configured()
+
+
 def start_media_workers(repo: PgRepository | None) -> None:
     if _state.workers and any(not task.done() for task in _state.workers):
         return
     _state.workers.clear()
-    if repo is None or not vision_configured():
+    if repo is None or not sticker_collection_enabled():
+        return
+    error = sticker_vision_config_error()
+    if error:
+        logger.warning("后台图片采集配置有问题: %s", error)
+    if not sticker_vision_configured():
         return
     cfg = get_video_config()
     _ensure_semaphores(cfg)
@@ -373,7 +400,7 @@ def schedule_media(
     *,
     priority: bool = False,
 ) -> list[asyncio.Task[str | None]]:
-    if not incoming.is_group or repo is None or not vision_configured():
+    if not incoming.is_group or repo is None or not _collection_available():
         return []
     direct = [
         (index, ref)
@@ -456,7 +483,7 @@ async def _analysis_context(repo: PgRepository, sha: str) -> str:
 
 
 async def _prepare_analysis(
-    raw: bytes, cfg: VideoConfig, context: str
+    raw: bytes, cfg: VideoConfig, context: str, *, sticker: bool = False
 ) -> tuple[PreparedMedia, dict[str, Any]]:
     prepared = await asyncio.to_thread(
         prepare_media,
@@ -465,7 +492,8 @@ async def _prepare_analysis(
         max_frames=cfg.animation_max_frames,
         frame_width=cfg.frame_width,
     )
-    return prepared, await analyze_media(prepared, context=context)
+    analysis = await analyze_media(prepared, context=context, sticker=sticker)
+    return prepared, analysis
 
 
 async def _process(repo: PgRepository, claim: dict[str, Any]) -> None:
@@ -481,7 +509,9 @@ async def _process(repo: PgRepository, claim: dict[str, Any]) -> None:
         vision_sem, _ = _ensure_semaphores(cfg)
         async with vision_sem:
             context = await _analysis_context(repo, sha)
-            prepared, analysis = await _prepare_analysis(raw, cfg, context)
+            prepared, analysis = await _prepare_analysis(
+                raw, cfg, context, sticker=True
+            )
         if not await media_repository.complete_asset(
             repo.pool,
             sha256=sha,
@@ -823,16 +853,13 @@ async def media_for_reply(
     ]
     if not entries:
         return []
-    if not vision_configured():
-        return [
-            _plain_note(index, "unavailable", "视觉模型未配置，无法分析图片")
-            for index, _ in entries
-        ][:_MAX_NOTES]
     cfg = get_video_config()
     timeout = max(0.0, float(cfg.image_wait_timeout))
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    can_collect = repo is not None and message_id is not None
+    can_collect = (
+        repo is not None and message_id is not None and _collection_available()
+    )
     direct = [
         (index, ref)
         for index, ref in entries
@@ -845,7 +872,14 @@ async def media_for_reply(
         notes.update(
             await _collect_group_notes(repo, incoming, message_id, direct, timeout)
         )
-    if ephemeral:
+    if ephemeral and not vision_configured():
+        notes.update(
+            {
+                index: _plain_note(index, "unavailable", "视觉模型未配置，无法分析图片")
+                for index, _ in ephemeral
+            }
+        )
+    elif ephemeral:
         quote_for_index: dict[int, dict[str, Any]] = {}
         quoted_entries = [(i, ref) for i, ref in ephemeral if ref.quoted]
         if quoted_entries and repo is not None:
